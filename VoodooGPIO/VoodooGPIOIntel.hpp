@@ -91,6 +91,13 @@ struct intel_padgroup {
  * the controller has pad groups of variable size the client driver can
  * pass custom @gpps and @ngpps instead.
  */
+class GPIOParentInterrupt;
+struct intel_irq_state {
+    bool requested;
+    bool armed;
+    bool verified;
+};
+
 struct intel_community {
     unsigned barno;
     unsigned padown_offset;
@@ -112,12 +119,14 @@ struct intel_community {
     IOVirtualAddress pad_regs;
 
     unsigned *interruptTypes;
+    intel_irq_state *irqState;
     OSObject **pinInterruptActionOwners;
     IOInterruptAction *pinInterruptAction;
     void **pinInterruptRefcons;
 };
 
 struct intel_pad_context {
+    bool saved;
     uint32_t padcfg0;
     uint32_t padcfg1;
     uint32_t padcfg2;
@@ -125,7 +134,6 @@ struct intel_pad_context {
 
 struct intel_community_context {
     uint32_t *intmask;
-    uint32_t *hostown;
 };
 
 struct intel_pinctrl_context {
@@ -177,6 +185,25 @@ protected:
  private:
     struct intel_pinctrl_context context;
     UInt32 nInactiveCommunities;
+    GPIOParentInterrupt* parentIRQ = nullptr;
+    unsigned armedCount = 0;
+    bool stopping = false;
+    bool dispatching = false;
+
+    template <class F> IOReturn gated(F action) {
+        if (!command_gate)
+            return kIOReturnNotReady;
+        return command_gate->runAction([](OSObject* owner, void* context, void*, void*, void*) -> IOReturn {
+            if (static_cast<VoodooGPIOIntel*>(owner)->stopping)
+                return kIOReturnNotReady;
+            return (*static_cast<F*>(context))();
+        }, &action);
+    }
+    IOReturn ensureParentIRQ();
+    IOReturn armPin(unsigned pin, intel_irq_state& state);
+    IOReturn disarmPin(unsigned pin, intel_irq_state& state);
+    static void dispatchIRQ(OSObject* owner, IOInterruptEventSource*, int);
+
 
     struct intel_community *intel_get_community(unsigned pin);
     struct intel_padgroup *intel_community_get_padgroup(struct intel_community *community, unsigned pin);
@@ -196,18 +223,18 @@ protected:
     bool intel_pinctrl_add_padgroups(intel_community *community);
 
     bool intel_pinctrl_should_save(unsigned pin);
-    void intel_pinctrl_pm_init();
+    bool intel_pinctrl_pm_init();
     void intel_pinctrl_pm_release();
     void intel_pinctrl_suspend();
     void intel_gpio_irq_init();
     UInt32 intel_gpio_is_requested(int base, unsigned int size);
-    UInt32 intel_gpio_update_pad_mode(IOVirtualAddress hostown, UInt32 mask, UInt32 value);
     void intel_pinctrl_resume();
 
     void intel_gpio_community_irq_handler(struct intel_community *community, bool *firstdelay);
     void intel_gpio_pin_irq_handler(unsigned hw_pin);
 
-    void InterruptOccurred(void *refCon, IOService *nub, int source);
+ protected:
+    void free() override;
 
  public:
     IOReturn getInterruptType(int pin, int *interruptType) override;
