@@ -1143,3 +1143,36 @@ void VoodooGPIOIntel::dispatchIRQ(OSObject* owner, IOInterruptEventSource*, int)
     }
     gpio->dispatching = false;
 }
+
+IOReturn VoodooGPIOIntel::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                               void *param1, void *param2, void *param3, void *param4) {
+    if (!functionName || !functionName->isEqualTo(kVoodooGPIOQueryPinIRQType))
+        return VoodooGPIO::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+
+    auto *state = static_cast<UInt32 *>(param3);
+    if (!state)
+        return kIOReturnBadArgument;
+    const int pin = static_cast<int>(reinterpret_cast<uintptr_t>(param1));
+    const unsigned type = static_cast<unsigned>(reinterpret_cast<uintptr_t>(param2));
+
+    // Only reads registers: unlike intel_gpio_irq_set_type() it does not take HOSTSW ownership or
+    // write PADCFG0, so asking does not change the pad.
+    return gated([&]() -> IOReturn {
+        int hw = intel_gpio_to_pin(pin, nullptr, nullptr);
+        if (hw < 0)
+            return kIOReturnNoInterrupt;
+        if (!controllerIsAwake)
+            return kIOReturnNotReady;
+        const auto reg = intel_get_padcfg(hw, PADCFG0);
+        if (!reg || !intel_pad_owned_by_host(hw)) {
+            *state = kVoodooGPIOPinIRQNotHostOwned;
+        } else {
+            const UInt32 current = readl(reg);
+            const bool matches = (current & PADCFG0_IRQ_TYPE_MASK) == intel_gpio_irq_type_bits(type);
+            *state = (matches || intel_pad_is_unlocked(hw)) ? kVoodooGPIOPinIRQUsable : kVoodooGPIOPinIRQPadLocked;
+            IOLog("%s::GPIO %d (pad %d): PADCFG0 %#x, lock %d, IRQ type %#x %s\n", getName(), pin, hw, current,
+                  intel_pad_locked(hw), type, *state == kVoodooGPIOPinIRQUsable ? "usable" : "cannot be programmed");
+        }
+        return kIOReturnSuccess;
+    });
+}

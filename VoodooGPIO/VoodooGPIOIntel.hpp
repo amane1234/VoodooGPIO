@@ -246,6 +246,10 @@ protected:
 
     IOReturn setInterruptTypeForPin(int pin, int type) override;
 
+    using IOService::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                  void *param1, void *param2, void *param3, void *param4) override;
+
     bool init(OSDictionary* properties) override;
 
     bool start(IOService *provider) override;

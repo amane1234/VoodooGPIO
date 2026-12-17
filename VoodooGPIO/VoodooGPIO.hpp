@@ -65,6 +65,25 @@ struct pinctrl_pin_desc {
 // Log only if current thread is interruptible, otherwise we will get a panic.
 #define TryLog(args...) do { if (ml_get_interrupts_enabled()) IOLog(args); } while (0)
 
+/*
+ * Read-only query whether a GPIO interrupt pin can be programmed for an IRQ type, through
+ * callPlatformFunction() so that clients need no new symbols or vtable slots:
+ *
+ *   UInt32 state;
+ *   gpio->callPlatformFunction(sym(kVoodooGPIOQueryPinIRQType), false,
+ *                              (void *)(uintptr_t)pin, (void *)(uintptr_t)irq_type, &state, nullptr);
+ *
+ * pin is the GPIO pin number from the ACPI GpioInt resource and irq_type a Linux IRQ_TYPE_* value.
+ * On kIOReturnSuccess, state is one of the kVoodooGPIOPinIRQ* values below. Controllers that do not
+ * implement the query return kIOReturnUnsupported.
+ */
+#define kVoodooGPIOQueryPinIRQType "VoodooGPIOQueryPinIRQType"
+enum {
+    kVoodooGPIOPinIRQUsable = 0,        // already set up for the type, or the pad can be reprogrammed
+    kVoodooGPIOPinIRQPadLocked = 1,     // PADCFGLOCK is set and the pad is set up differently
+    kVoodooGPIOPinIRQNotHostOwned = 2,  // the pad is owned by another agent (PAD_OWN)
+};
+
 class VoodooGPIO : public IOService {
     OSDeclareAbstractStructors(VoodooGPIO);
 
