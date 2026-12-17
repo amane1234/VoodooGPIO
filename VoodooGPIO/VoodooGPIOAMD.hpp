@@ -9,7 +9,7 @@
 
 #ifndef VoodooGPIOAMD_hpp
 #define VoodooGPIOAMD_hpp
-#include "VoodooGPIO.hpp"
+#include "VoodooGPIOPinCore.hpp"
 
 /**
  * struct pingroup - provides information on pingroup
@@ -1633,30 +1633,22 @@ private:
     const struct amd_function *functions = nullptr;
     size_t nfunctions {0};
     UInt32 *saved_regs = nullptr;
-    int irq {-1};
     IOMemoryMap *mmap = nullptr;
     IOVirtualAddress base {0};
     IOSimpleLock *lock = nullptr;
-    unsigned nirqs {0};          // highest pin number + 1
-    bool *pinEnabled = nullptr;
-    unsigned registeredCount {0};
+    friend class GPIOPinCore<VoodooGPIOAMD>;
+    GPIOPinCore<VoodooGPIOAMD> core;
     volatile SInt32 inHandler {0};
     volatile SInt32 handlerEntries {0};
 
-    bool isValidPin(int pin) const { return pin >= 0 && static_cast<unsigned>(pin) < nirqs; }
     void amd_gpio_update(unsigned pin, UInt32 clear, UInt32 set);
-    unsigned *interruptTypes = nullptr;
-    OSObject **pinInterruptActionOwners = nullptr;
-    IOInterruptAction *pinInterruptAction = nullptr;
-    void **pinInterruptRefcons = nullptr;
-
-    void amd_gpio_irq_enable(unsigned pin);
-    void amd_gpio_irq_mask(unsigned pin);
-    void amd_gpio_irq_disable(unsigned pin);
-    void amd_gpio_irq_unmask(unsigned pin);
+    void irqEnable(unsigned pin);
+    void irqMask(unsigned pin);
+    void irqDisable(unsigned pin);
+    void irqUnmask(unsigned pin);
     void amd_gpio_irq_eoi();
-    int amd_gpio_irq_set_type(unsigned pin, unsigned int type);
-    bool do_amd_gpio_irq_handler(int irq);
+    int irqSetType(unsigned pin, unsigned int type);
+    void do_amd_gpio_irq_handler();
     void amd_gpio_irq_init();
     int amd_gpio_suspend();
     int amd_gpio_resume();
