@@ -648,6 +648,21 @@ static void amdWriteTrace() {
         CHECK(writes[i].first == amdGolden[i][0] && writes[i].second == amdGolden[i][1]);
 }
 
+// What the client asked for while asleep holds after wake
+static void amdEnableStateAcrossSleep() {
+    AMD d;
+    int n = 0;
+    CHECK(d.arm(9, IRQ_TYPE_LEVEL_LOW, &n));
+    CHECK(d.arm(12, IRQ_TYPE_LEVEL_LOW, &n));
+    CHECK(d.gpio->disableInterrupt(12) == 0);
+    d.gpio->setPowerState(0, d.gpio);
+    CHECK(d.gpio->disableInterrupt(9) == 0);
+    CHECK(d.gpio->enableInterrupt(12) == 0);
+    d.gpio->setPowerState(1, d.gpio);
+    CHECK(!(d.pin(9) & (ENABLE | MASK)));
+    CHECK((d.pin(12) & (ENABLE | MASK)) == (ENABLE | MASK));
+}
+
 int main() {
 #define P(c) platform<c>(#c); restart<c>()
     P(VoodooGPIOSunrisePointLP); P(VoodooGPIOSunrisePointH); P(VoodooGPIOCannonLakeLP); P(VoodooGPIOCannonLakeH);
@@ -676,6 +691,7 @@ int main() {
     amdLevelCallback();
     amdUnregisterInHandler();
     amdSleepMasks();
+    amdEnableStateAcrossSleep();
     amdLostEoiIsSent();
     amdStopWithClients();
     amdSleepWake();

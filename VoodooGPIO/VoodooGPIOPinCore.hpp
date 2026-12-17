@@ -56,6 +56,7 @@ public:
     bool isValid(int pin) const { return pin >= 0 && static_cast<unsigned>(pin) < npins; }
     bool isClaimed(int pin) const { return isValid(pin) && pins[pin].owner; }
     unsigned type(unsigned pin) const { return pins[pin].type; }
+    bool isEnabled(unsigned pin) const { return pins[pin].enabled; }
 
     IOReturn claim(int pin, OSObject *target, IOInterruptAction action, void *refcon) {
         if (!isValid(pin))

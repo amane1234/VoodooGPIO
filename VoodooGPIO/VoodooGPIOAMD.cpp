@@ -226,6 +226,12 @@ int VoodooGPIOAMD::amd_gpio_resume() {
             continue;
 
         this->saved_regs[i] |= readl(this->base + pin * 4) & PIN_IRQ_PENDING;
+        // The client may have enabled or disabled the pin since suspend saved it
+        const UInt32 enable = BIT(INTERRUPT_ENABLE_OFF) | BIT(INTERRUPT_MASK_OFF);
+        if (core.isEnabled(pin))
+            this->saved_regs[i] |= enable;
+        else
+            this->saved_regs[i] &= ~enable;
         LOCKED(writel(this->saved_regs[i], this->base + pin * 4));
     }
 
