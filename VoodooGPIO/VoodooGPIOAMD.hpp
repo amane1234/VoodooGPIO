@@ -1640,7 +1640,6 @@ private:
     unsigned nirqs {0};          // highest pin number + 1
     bool *pinEnabled = nullptr;
     unsigned registeredCount {0};
-    unsigned enabledCount {0};
     volatile SInt32 inHandler {0};
     volatile SInt32 handlerEntries {0};
 
@@ -1651,7 +1650,8 @@ private:
     IOInterruptAction *pinInterruptAction = nullptr;
     void **pinInterruptRefcons = nullptr;
 
-    bool amd_gpio_irq_enable(unsigned pin);
+    void amd_gpio_irq_enable(unsigned pin);
+    void amd_gpio_irq_mask(unsigned pin);
     void amd_gpio_irq_disable(unsigned pin);
     void amd_gpio_irq_unmask(unsigned pin);
     void amd_gpio_irq_eoi();

@@ -26,7 +26,7 @@
  *  handlerEntries  number of times the handler was entered.
  */
 
-/* Longest wait for INTERRUPT_ENABLE to read back, in steps of 10 us (debounce warm up is ~900 us) */
+/* Longest wait for INTERRUPT_ENABLE to read back, in steps of 10 us (debounce settles in ~900 us) */
 #define ENABLE_POLL_STEPS 500
 
 /*
@@ -45,27 +45,16 @@ void VoodooGPIOAMD::amd_gpio_update(unsigned pin, UInt32 clear, UInt32 set) {
     LOCKED(writel((readl(base + pin * 4) & ~clear) | set, base + pin * 4));
 }
 
-bool VoodooGPIOAMD::amd_gpio_irq_enable(unsigned pin) {
-    const UInt32 mask = BIT(INTERRUPT_ENABLE_OFF) | BIT(INTERRUPT_MASK_OFF);
-    amd_gpio_update(pin, 0, mask);
-
-    /*
-     * When debounce logic is enabled it takes ~900 us before interrupts
-     * can be enabled. During this "debounce warm up" period the
-     * "INTERRUPT_ENABLE" bit will read as 0. Poll the bit here until it
-     * reads back as 1, signaling that interrupts are now enabled.
-     */
-    for (int i = 0; i < ENABLE_POLL_STEPS; i++) {
-        if ((readl(base + pin * 4) & mask) == mask)
-            return true;
-        IODelay(10);
-    }
-    IOLog("%s::GPIO %u: interrupt enable did not take effect\n", getName(), pin);
-    return false;
+void VoodooGPIOAMD::amd_gpio_irq_enable(unsigned pin) {
+    amd_gpio_update(pin, 0, BIT(INTERRUPT_ENABLE_OFF) | BIT(INTERRUPT_MASK_OFF));
 }
 
 void VoodooGPIOAMD::amd_gpio_irq_disable(unsigned pin) {
     amd_gpio_update(pin, BIT(INTERRUPT_ENABLE_OFF) | BIT(INTERRUPT_MASK_OFF), 0);
+}
+
+void VoodooGPIOAMD::amd_gpio_irq_mask(unsigned pin) {
+    amd_gpio_update(pin, BIT(INTERRUPT_MASK_OFF), 0);
 }
 
 void VoodooGPIOAMD::amd_gpio_irq_unmask(unsigned pin) {
@@ -115,6 +104,20 @@ int VoodooGPIOAMD::amd_gpio_irq_set_type(unsigned pin, unsigned int type) {
     }
 
     pin_reg |= CLR_INTR_STAT << INTERRUPT_STS_OFF;
+    /*
+     * A write to a debounce register can block status generation for all pins for a while, during which
+     * INTERRUPT_ENABLE reads as 0. As pinctrl-amd does: enable the pin (masked), wait for the bit to read
+     * back, then write the wanted value, all under the lock.
+     */
+    writel((pin_reg | BIT(INTERRUPT_ENABLE_OFF)) & ~BIT(INTERRUPT_MASK_OFF), this->base + pin*4);
+    bool settled = false;
+    for (int i = 0; i < ENABLE_POLL_STEPS && !settled; i++) {
+        settled = readl(this->base + pin*4) & BIT(INTERRUPT_ENABLE_OFF);
+        if (!settled)
+            IODelay(10);
+    }
+    if (!settled)
+        ret = -1;
     writel(pin_reg, this->base + pin*4);
     IOSimpleLockUnlockEnableInterrupt(lock, state);
 
@@ -161,12 +164,15 @@ bool VoodooGPIOAMD::do_amd_gpio_irq_handler(int irq) {
             if (pin >= this->nirqs)
                 break;
 
-            if (OSObject *owner = this->pinInterruptActionOwners[pin])
+            if (OSObject *owner = this->pinInterruptActionOwners[pin]) {
+                // Level: masked while the client runs, unmasked unless it disabled the pin meanwhile
+                const bool level = this->interruptTypes[pin] & IRQ_TYPE_LEVEL_MASK;
+                if (level)
+                    this->amd_gpio_irq_mask(pin);
                 this->pinInterruptAction[pin](owner, this->pinInterruptRefcons[pin], this, pin);
-
-            // For Level interrupts, we need to clear the interrupt status or we get too many interrupts
-            if (this->interruptTypes[pin] & IRQ_TYPE_LEVEL_MASK)
-                this->amd_gpio_irq_unmask(pin);
+                if (level && this->pinEnabled[pin])
+                    this->amd_gpio_irq_unmask(pin);
+            }
 
             /* Clear interrupt.
              * We must read the pin register again, in case the
@@ -180,7 +186,7 @@ bool VoodooGPIOAMD::do_amd_gpio_irq_handler(int irq) {
             LOCKED(
                 regval = readl((IOVirtualAddress)(regs + i));
                 if (spurious)
-                    regval &= ~BIT(INTERRUPT_ENABLE_OFF);
+                    regval &= ~BIT(INTERRUPT_MASK_OFF);
                 writel(regval, (IOVirtualAddress)(regs + i))
             );
             if (spurious)
@@ -202,9 +208,8 @@ void VoodooGPIOAMD::amd_gpio_irq_init() {
     UInt32 pin_reg, mask;
     int i;
 
-    mask = BIT(WAKE_CNTRL_OFF_S0I3) | BIT(WAKE_CNTRL_OFF_S3) |
-        BIT(INTERRUPT_MASK_OFF) | BIT(INTERRUPT_ENABLE_OFF) |
-        BIT(WAKE_CNTRL_OFF_S4);
+    // Like pinctrl-amd only wake bits are cleared; an interrupt left on by the firmware is masked as spurious
+    mask = BIT(WAKE_CNTRL_OFF_S0I3) | BIT(WAKE_CNTRL_OFF_S3) | BIT(WAKE_CNTRL_OFF_S4);
 
     for (i = 0; i < this->npins; i++) {
         const unsigned pin = this->pins[i].number;
@@ -214,11 +219,22 @@ void VoodooGPIOAMD::amd_gpio_irq_init() {
     }
 }
 
+/* As pinctrl-amd: only pins in use are saved and restored */
 int VoodooGPIOAMD::amd_gpio_suspend() {
+    const UInt32 wake_mask = BIT(WAKE_CNTRL_OFF_S0I3) | BIT(WAKE_CNTRL_OFF_S3);
+
     for (size_t i = 0; i < this->npins; i++) {
-        int pin = this->pins[i].number;
+        const unsigned pin = this->pins[i].number;
+        if (!this->pinInterruptActionOwners[pin])
+            continue;
 
         this->saved_regs[i] = readl(this->base + pin * 4) & ~PIN_IRQ_PENDING;
+
+        // Mask interrupts that are not a wake source, and clear debounce, which can keep the system from waking
+        UInt32 clear = DB_CNTRl_MASK << DB_CNTRL_OFF;
+        if (!(this->saved_regs[i] & wake_mask))
+            clear |= BIT(INTERRUPT_MASK_OFF);
+        amd_gpio_update(pin, clear, 0);
     }
 
     return 0;
@@ -226,10 +242,12 @@ int VoodooGPIOAMD::amd_gpio_suspend() {
 
 int VoodooGPIOAMD::amd_gpio_resume() {
     for (size_t i = 0; i < this->npins; i++) {
-        int pin = this->pins[i].number;
+        const unsigned pin = this->pins[i].number;
+        if (!this->pinInterruptActionOwners[pin])
+            continue;
 
         this->saved_regs[i] |= readl(this->base + pin * 4) & PIN_IRQ_PENDING;
-        writel(this->saved_regs[i], this->base + pin * 4);
+        LOCKED(writel(this->saved_regs[i], this->base + pin * 4));
     }
 
     return 0;
@@ -308,8 +326,10 @@ IOReturn VoodooGPIOAMD::unregisterInterrupt(int pin) {
     this->interruptTypes[pin] = IRQ_TYPE_NONE;
     this->pinInterruptRefcons[pin] = NULL;
 
-    if (--registeredCount == 0)
+    if (--registeredCount == 0) {
+        getProvider()->disableInterrupt(0);
         return getProvider()->unregisterInterrupt(0);
+    }
 
     return kIOReturnSuccess;
 }
@@ -321,16 +341,9 @@ IOReturn VoodooGPIOAMD::enableInterrupt(int pin) {
     if (!isValidPin(pin) || !this->pinInterruptActionOwners[pin])
         return kIOReturnNoInterrupt;
 
-    // Program the trigger before the pin is enabled
-    this->amd_gpio_irq_set_type(pin, this->interruptTypes[pin]);
-    if (!this->amd_gpio_irq_enable(pin)) {
-        this->amd_gpio_irq_disable(pin);
-        return kIOReturnIOError;
-    }
-    if (!this->pinEnabled[pin]) {
-        this->pinEnabled[pin] = true;
-        ++enabledCount;
-    }
+    // The trigger was programmed by setInterruptTypeForPin(); clients enable after every read
+    this->pinEnabled[pin] = true;
+    this->amd_gpio_irq_enable(pin);
     IOReturn ret = this->getProvider()->enableInterrupt(0);
 
     /*
@@ -370,12 +383,9 @@ IOReturn VoodooGPIOAMD::disableInterrupt(int pin) {
         return kIOReturnNoInterrupt;
 
     this->amd_gpio_irq_disable(pin);
-    if (this->pinEnabled[pin]) {
-        this->pinEnabled[pin] = false;
-        --enabledCount;
-    }
-    // The vector is shared by all pins: it stays on while any of them is enabled
-    return enabledCount ? kIOReturnSuccess : this->getProvider()->disableInterrupt(0);
+    this->pinEnabled[pin] = false;
+    // As in pinctrl-amd only the pin is turned off; the shared vector stays on
+    return kIOReturnSuccess;
 }
 
 /**
@@ -389,9 +399,12 @@ IOReturn VoodooGPIOAMD::setInterruptTypeForPin(int pin, int type) {
         type != IRQ_TYPE_LEVEL_HIGH && type != IRQ_TYPE_LEVEL_LOW)
         return kIOReturnBadArgument;
 
+    // Written at once, as pinctrl-amd does; while asleep there is nothing to write to
+    if (!controllerIsAwake)
+        return kIOReturnNotReady;
     this->interruptTypes[pin] = type;
-    if (this->pinEnabled[pin])
-        this->amd_gpio_irq_set_type(pin, type);
+    if (this->amd_gpio_irq_set_type(pin, type))
+        return kIOReturnIOError;
     return kIOReturnSuccess;
 }
 
@@ -535,7 +548,7 @@ void VoodooGPIOAMD::stop(IOService *provider) {
                 amd_gpio_irq_disable(pin);
         this->getProvider()->disableInterrupt(0);
         this->getProvider()->unregisterInterrupt(0);
-        registeredCount = enabledCount = 0;
+        registeredCount = 0;
     }
 
     OSSafeReleaseNULL(mmap);

@@ -71,6 +71,8 @@ OSDefineMetaClassAndStructors(GPIOParentInterrupt, IOInterruptEventSource);
 #define PADCFG0_GPIORXSTATE         BIT(1)
 #define PADCFG0_GPIOTXSTATE         BIT(0)
 
+#define PADCFG0_PMODE_GPIO          0
+
 #define PADCFG1                     0x004
 #define PADCFG1_TERM_UP             BIT(13)
 #define PADCFG1_TERM_SHIFT          10
@@ -144,6 +146,10 @@ bool VoodooGPIOIntel::intel_pad_owned_by_host(unsigned pin) {
         return false;
     if (!community->padown_offset)
         return true;
+
+    /* New HW generations have extended PAD_OWN registers */
+    if (community->features & PINCTRL_FEATURE_3BIT_PAD_OWN)
+        return !(readl(community->regs + community->padown_offset + pin_to_padno(community, pin) * 4) & 7);
 
     padgrp = intel_community_get_padgroup(community, pin);
     if (!padgrp)
@@ -312,18 +318,15 @@ void VoodooGPIOIntel::intel_gpio_irq_mask_unmask(unsigned pin, bool mask) {
         reg = community->regs + community->ie_offset + gpp * 4;
         is = community->regs + community->is_offset + gpp * 4;
 
+        /* Clear interrupt status first to avoid unexpected interrupt */
+        writel(static_cast<UInt32>(BIT(gpp_offset)), is);
+
         value = readl(reg);
-        if (mask) {
+        if (mask)
             value &= ~BIT(gpp_offset);
-            writel(value, reg);
-            /* Clear interrupt status after masking to avoid re-latching while active */
-            writel(static_cast<UInt32>(BIT(gpp_offset)), is);
-        } else {
-            /* Clear interrupt status first to avoid unexpected interrupt */
-            writel(static_cast<UInt32>(BIT(gpp_offset)), is);
+        else
             value |= BIT(gpp_offset);
-            writel(value, reg);
-        }
+        writel(value, reg);
     }
 }
 
@@ -331,20 +334,22 @@ void VoodooGPIOIntel::intel_gpio_irq_mask_unmask(unsigned pin, bool mask) {
  * @param pin Hardware GPIO pin number to set its type.
  * @param type Type to set.
  */
-/* RXEVCFG, RXINV and PMODE as intel_gpio_irq_set_type() programs them for @type */
+/* RXEVCFG and RXINV for @type, as intel_gpio_irq_type() in pinctrl-intel chooses them */
 static UInt32 intel_gpio_irq_type_bits(unsigned type) {
+    UInt32 rxevcfg = PADCFG0_RXEVCFG_DISABLED;
     if ((type & IRQ_TYPE_EDGE_BOTH) == IRQ_TYPE_EDGE_BOTH)
-        return PADCFG0_RXEVCFG_EDGE_BOTH << PADCFG0_RXEVCFG_SHIFT;
-    if (type & IRQ_TYPE_EDGE_FALLING)
-        return (PADCFG0_RXEVCFG_EDGE << PADCFG0_RXEVCFG_SHIFT) | PADCFG0_RXINV;
-    if (type & IRQ_TYPE_EDGE_RISING)
-        return PADCFG0_RXEVCFG_EDGE << PADCFG0_RXEVCFG_SHIFT;
-    if (type & IRQ_TYPE_LEVEL_MASK)
-        return (type & IRQ_TYPE_LEVEL_LOW) ? PADCFG0_RXINV : 0;
-    return PADCFG0_RXEVCFG_DISABLED << PADCFG0_RXEVCFG_SHIFT;
+        rxevcfg = PADCFG0_RXEVCFG_EDGE_BOTH;
+    else if (type & (IRQ_TYPE_EDGE_FALLING | IRQ_TYPE_EDGE_RISING))
+        rxevcfg = PADCFG0_RXEVCFG_EDGE;
+    else if (type & IRQ_TYPE_LEVEL_MASK)
+        rxevcfg = PADCFG0_RXEVCFG_LEVEL;
+
+    const bool invert = type == IRQ_TYPE_EDGE_FALLING || type == IRQ_TYPE_LEVEL_LOW;
+    return (rxevcfg << PADCFG0_RXEVCFG_SHIFT) | (invert ? PADCFG0_RXINV : 0);
 }
 
-#define PADCFG0_IRQ_TYPE_MASK (PADCFG0_RXEVCFG_MASK | PADCFG0_RXINV | PADCFG0_PMODE_MASK)
+/* The bits an interrupt cannot work without: they are checked after writing them */
+#define PADCFG0_IRQ_TYPE_MASK (PADCFG0_RXEVCFG_MASK | PADCFG0_RXINV | PADCFG0_PMODE_MASK | PADCFG0_GPIORXDIS)
 
 bool VoodooGPIOIntel::intel_gpio_irq_set_type(unsigned pin, unsigned type) {
     const auto reg = intel_get_padcfg(pin, PADCFG0);
@@ -354,9 +359,14 @@ bool VoodooGPIOIntel::intel_gpio_irq_set_type(unsigned pin, unsigned type) {
     }
     const UInt32 before = readl(reg);
     const UInt32 expected = intel_gpio_irq_type_bits(type);
-    if ((before & PADCFG0_IRQ_TYPE_MASK) == expected)
+
+    // GPIO mode, input only, not routed to IOxAPIC, SCI, SMI or NMI (intel_gpio_set_gpio_mode())
+    UInt32 value = before & ~(PADCFG0_IRQ_TYPE_MASK | PADCFG0_GPIROUTIOXAPIC | PADCFG0_GPIROUTSCI |
+                              PADCFG0_GPIROUTSMI | PADCFG0_GPIROUTNMI);
+    value |= (PADCFG0_PMODE_GPIO << PADCFG0_PMODE_SHIFT) | PADCFG0_GPIOTXDIS | expected;
+    if (value == before)
         return true;
-    writel((before & ~PADCFG0_IRQ_TYPE_MASK) | expected, reg);
+    writel(value, reg);
     if ((readl(reg) & PADCFG0_IRQ_TYPE_MASK) == expected)
         return true;
     IOLog("%s::GPIO %u: IRQ type %#x rejected (lock %d)\n", getName(), pin, type, intel_pad_locked(pin));
@@ -410,11 +420,26 @@ bool VoodooGPIOIntel::intel_pinctrl_add_padgroups(intel_community *community) {
         else
             padown_num += DIV_ROUND_UP(gpps[i].size * 4, 32);
     }
-    community->static_gpps = community->gpps;
     community->gpps = gpps;
     community->ngpps = ngpps;
     community->gpps_alloc = true;
     return true;
+}
+
+/*
+ * The firmware may route a pad straight to the IOxAPIC ("direct IRQ"). No client registers such a pin here, but
+ * some firmware restores it wrongly after sleep (https://bugzilla.kernel.org/show_bug.cgi?id=214749).
+ */
+static bool intel_gpio_is_direct_irq(UInt32 value) {
+    return (value & PADCFG0_GPIROUTIOXAPIC) && !(value & PADCFG0_GPIORXDIS) && (value & PADCFG0_GPIOTXDIS) &&
+           ((value & PADCFG0_PMODE_MASK) >> PADCFG0_PMODE_SHIFT) == PADCFG0_PMODE_GPIO;
+}
+
+static void intel_gpio_update_reg(IOVirtualAddress reg, UInt32 mask, UInt32 value) {
+    const UInt32 curr = readl(reg);
+    const UInt32 updated = (curr & ~mask) | (value & mask);
+    if (curr != updated)
+        writel(updated, reg);
 }
 
 bool VoodooGPIOIntel::intel_pinctrl_should_save(unsigned pin) {
@@ -434,7 +459,8 @@ bool VoodooGPIOIntel::intel_pinctrl_should_save(unsigned pin) {
     if (community->pinInterruptActionOwners[communityidx])
         return true;
 
-    return false;
+    const auto padcfg = intel_get_padcfg(pin, PADCFG0);
+    return padcfg && intel_gpio_is_direct_irq(readl(padcfg));
 }
 
 bool VoodooGPIOIntel::intel_pinctrl_pm_init() {
@@ -452,7 +478,8 @@ bool VoodooGPIOIntel::intel_pinctrl_pm_init() {
         intel_community *community = &communities[i];
 
         context.communities[i].intmask = IONew(UInt32, community->ngpps);
-        if (!context.communities[i].intmask)
+        context.communities[i].hostown = IONew(UInt32, community->ngpps);
+        if (!context.communities[i].intmask || !context.communities[i].hostown)
             return false;
     }
     return true;
@@ -460,8 +487,10 @@ bool VoodooGPIOIntel::intel_pinctrl_pm_init() {
 
 void VoodooGPIOIntel::intel_pinctrl_pm_release() {
     if (context.communities) {
-        for (unsigned i = 0; i < ncommunities; ++i)
+        for (unsigned i = 0; i < ncommunities; ++i) {
             IOSafeDeleteNULL(context.communities[i].intmask, UInt32, communities[i].ngpps);
+            IOSafeDeleteNULL(context.communities[i].hostown, UInt32, communities[i].ngpps);
+        }
     }
 
     IOSafeDeleteNULL(context.communities, intel_community_context, ncommunities);
@@ -509,6 +538,8 @@ void VoodooGPIOIntel::intel_pinctrl_suspend() {
             const auto& group = community->gpps[gpp];
             const UInt32 managed = group.gpio_base < 0 ? 0 : intel_gpio_is_requested(group.gpio_base, group.size);
             communityContexts[i].intmask[gpp] = readl(base + group.reg_num * 4) & ~managed;
+            if (community->hostown_offset)
+                communityContexts[i].hostown[gpp] = readl(community->regs + community->hostown_offset + group.reg_num * 4);
         }
     }
 }
@@ -553,47 +584,31 @@ void VoodooGPIOIntel::intel_pinctrl_resume() {
 
     struct intel_pad_context *pads = context.pads;
     for (int i = 0; i < npins; i++) {
-        const struct pinctrl_pin_desc *desc = &pins[i];
-        IOVirtualAddress padcfg;
-        uint32_t val;
+        const unsigned pin = pins[i].number;
 
-        if (!pads[i].saved || !intel_pinctrl_should_save(desc->number) || intel_pad_acpi_mode(desc->number))
+        /* If the firmware mangled the register too much, the saved value tells that it was a direct IRQ */
+        if (!pads[i].saved || !(intel_pinctrl_should_save(pin) || intel_gpio_is_direct_irq(pads[i].padcfg0)))
             continue;
 
-        padcfg = intel_get_padcfg(desc->number, PADCFG0);
-        if (!padcfg)
-            continue;
-
-        val = readl(padcfg) & ~PADCFG0_GPIORXSTATE;
-        if (val != pads[i].padcfg0)
-            writel(pads[i].padcfg0, padcfg);
-
-        padcfg = intel_get_padcfg(desc->number, PADCFG1);
-        if (!padcfg)
-            continue;
-
-        val = readl(padcfg);
-        if (val != pads[i].padcfg1) {
-            writel(pads[i].padcfg1, padcfg);
-        }
-
-        padcfg = intel_get_padcfg(desc->number, PADCFG2);
-        if (padcfg) {
-            val = readl(padcfg);
-            if (val != pads[i].padcfg2) {
-                writel(pads[i].padcfg2, padcfg);
-            }
+        const UInt32 saved[] = {pads[i].padcfg0, pads[i].padcfg1, pads[i].padcfg2};
+        for (unsigned n = 0; n < 3; n++) {
+            const auto padcfg = intel_get_padcfg(pin, n * 4);
+            if (padcfg)
+                intel_gpio_update_reg(padcfg, n ? ~0U : ~PADCFG0_GPIORXSTATE, saved[n]);
         }
     }
 
-    struct intel_community_context *communityContexts = context.communities;
     for (int i = 0; i < ncommunities; i++) {
         struct intel_community *community = &communities[i];
         for (unsigned gpp = 0; gpp < community->ngpps; ++gpp) {
             const auto& group = community->gpps[gpp];
             const UInt32 managed = group.gpio_base < 0 ? 0 : intel_gpio_is_requested(group.gpio_base, group.size);
-            writel(communityContexts[i].intmask[gpp] & ~managed,
-                   community->regs + community->ie_offset + group.reg_num * 4);
+            // Requested pins stay masked here; armPin() below unmasks them once their pad checks out
+            intel_gpio_update_reg(community->regs + community->ie_offset + group.reg_num * 4, ~0U,
+                                  context.communities[i].intmask[gpp] & ~managed);
+            if (community->hostown_offset)
+                intel_gpio_update_reg(community->regs + community->hostown_offset + group.reg_num * 4, managed,
+                                      context.communities[i].hostown[gpp]);
         }
     }
 
@@ -624,6 +639,15 @@ bool VoodooGPIOIntel::start(IOService *provider) {
     if (!IOService::start(provider))
         return false;
 
+    // The platform tables stay untouched: work on a copy
+    const struct intel_community *soc_communities = communities;
+    communities = IONew(intel_community, ncommunities);
+    if (!communities) {
+        ncommunities = 0;
+        return false;
+    }
+    memcpy(communities, soc_communities, ncommunities * sizeof(intel_community));
+
     isInterruptBusy = true;
 
     workLoop = IOWorkLoop::workLoop();
@@ -652,7 +676,7 @@ bool VoodooGPIOIntel::start(IOService *provider) {
         community->regs = 0;
         community->pad_regs = 0;
 
-        community->mmap = provider->mapDeviceMemoryWithIndex(i);
+        community->mmap = provider->mapDeviceMemoryWithIndex(community->barno);
         if (!community->mmap) {
             IOLog("%s:VoodooGPIO error mapping community %d\n", getName(), i);
             stop(provider);
@@ -663,17 +687,22 @@ bool VoodooGPIOIntel::start(IOService *provider) {
         community->regs = regs;
 
         /*
-         * Determine community features based on the revision if
-         * not specified already.
+         * Determine community features based on the revision.
+         * A value of all ones means the device is not present.
          */
-        if (!community->features) {
-            UInt32 rev;
-            rev = (readl(regs + REVID) & REVID_MASK) >> REVID_SHIFT;
-            if (rev >= 0x94) {
-                community->features |= PINCTRL_FEATURE_DEBOUNCE;
-                community->features |= PINCTRL_FEATURE_1K_PD;
-            }
+        const UInt32 value = readl(regs + REVID);
+        if (value == ~0U) {
+            IOLog("%s::Community %d does not respond\n", getName(), i);
+            stop(provider);
+            return false;
         }
+        const UInt32 revision = (value & REVID_MASK) >> REVID_SHIFT;
+        if (revision >= 0x92) {
+            community->features |= PINCTRL_FEATURE_DEBOUNCE;
+            community->features |= PINCTRL_FEATURE_1K_PD;
+        }
+        if (revision >= 0x110)
+            community->features |= PINCTRL_FEATURE_3BIT_PAD_OWN;
 
         /* Read offset of the pad configuration registers */
         UInt32 padbar = readl(regs + PADBAR);
@@ -799,9 +828,6 @@ void VoodooGPIOIntel::stop(IOService *provider) {
     for (int i = 0; i < ncommunities; i++) {
         if (communities[i].gpps_alloc) {
             IOSafeDeleteNULL(communities[i].gpps, intel_padgroup, communities[i].ngpps);
-            // The platform table is static: put it back so that the driver can be started again
-            communities[i].gpps = communities[i].static_gpps;
-            communities[i].gpps_alloc = false;
         }
 
         IOSafeDeleteNULL(communities[i].pinInterruptActionOwners, OSObject*, communities[i].npins);
@@ -811,6 +837,9 @@ void VoodooGPIOIntel::stop(IOService *provider) {
         IOSafeDeleteNULL(communities[i].pinInterruptRefcons, void*, communities[i].npins);
         OSSafeReleaseNULL(communities[i].mmap);
     }
+
+    IOSafeDeleteNULL(communities, intel_community, ncommunities);
+    ncommunities = 0;
 
     OSSafeReleaseNULL(registered_pin_list);
     PMstop();
@@ -856,44 +885,6 @@ IOReturn VoodooGPIOIntel::setPowerState(unsigned long powerState, IOService* wha
         });
     }
     return kIOPMAckImplied;
-}
-
-void VoodooGPIOIntel::intel_gpio_pin_irq_handler(unsigned hw_pin) {
-    intel_community *community = intel_get_community(hw_pin);
-    intel_padgroup *pad_group = NULL;
-    if (!community || !(pad_group = intel_community_get_padgroup(community, hw_pin))) {
-        return;
-    }
-
-    unsigned long pending, enabled;
-    IOVirtualAddress pending_address = community->regs + community->is_offset + pad_group->reg_num * 4;
-    pending = readl(pending_address);
-    enabled = readl(community->regs + community->ie_offset + pad_group->reg_num * 4);
-
-    /* Only interrupts that are enabled */
-    pending &= enabled;
-
-    if (!pending) {
-        return;
-    }
-
-    int pad_group_i = hw_pin - pad_group->base;
-    if (!((pending >> pad_group_i) & 0x1)) {
-        return;
-    }
-
-    // A callback can mask or rearm this pin. Acknowledge this edge first.
-    writel(static_cast<UInt32>(BIT(pad_group_i)), pending_address);
-    int community_i = hw_pin - community->pin_base;
-    if (!community->irqState[community_i].armed)
-        return;
-    OSObject *owner = community->pinInterruptActionOwners[community_i];
-    if (owner) {
-        IOInterruptAction handler = community->pinInterruptAction[community_i];
-        void *refcon = community->pinInterruptRefcons[community_i];
-        handler(owner, refcon, this, pad_group_i + pad_group->gpio_base);
-    }
-
 }
 
 IOReturn VoodooGPIOIntel::ensureParentIRQ() {
@@ -1090,18 +1081,45 @@ IOReturn VoodooGPIOIntel::setInterruptTypeForPin(int pin, int type) {
     });
 }
 
+/* intel_gpio_irq() with the level and edge flow handlers of pinctrl-intel's IRQ chip */
 void VoodooGPIOIntel::dispatchIRQ(OSObject* owner, IOInterruptEventSource*, int) {
     auto* gpio = static_cast<VoodooGPIOIntel*>(owner);
     if (!gpio->controllerIsAwake || gpio->stopping)
         return;
     gpio->dispatching = true;
-    for (unsigned i = 0; i < gpio->registered_pin_list->getCount();) {
-        auto* number = static_cast<OSNumber*>(gpio->registered_pin_list->getObject(i));
-        unsigned pin = number->unsigned32BitValue();
-        gpio->intel_gpio_pin_irq_handler(pin);
-        // A client may synchronously unregister its current pin.
-        if (gpio->registered_pin_list->getObject(i) == number)
-            ++i;
+    for (unsigned i = 0; i < gpio->ncommunities; i++) {
+        intel_community* community = &gpio->communities[i];
+        for (unsigned g = 0; g < community->ngpps; g++) {
+            const intel_padgroup* group = &community->gpps[g];
+            const IOVirtualAddress is = community->regs + community->is_offset + group->reg_num * 4;
+            const UInt32 pending = readl(is) & readl(community->regs + community->ie_offset + group->reg_num * 4);
+
+            for (unsigned bit = 0; pending && bit < group->size; bit++) {
+                if (!(pending & BIT(bit)))
+                    continue;
+                const unsigned pin = group->base + bit;
+                const unsigned n = pin - community->pin_base;
+                OSObject* target = community->pinInterruptActionOwners[n];
+                if (!target || !community->irqState[n].armed) {
+                    // Nobody will ever handle it: keep it quiet
+                    gpio->intel_gpio_irq_mask_unmask(pin, true);
+                    continue;
+                }
+                // Level: masked while the client runs. Edge: acknowledged first, so a new edge is not lost
+                const bool level = community->interruptTypes[n] & IRQ_TYPE_LEVEL_MASK;
+                if (level)
+                    gpio->intel_gpio_irq_mask_unmask(pin, true);
+                else
+                    writel(static_cast<UInt32>(BIT(bit)), is);
+
+                community->pinInterruptAction[n](target, community->pinInterruptRefcons[n], gpio,
+                                                 group->gpio_base + bit);
+
+                // Unless the client disabled or unregistered it meanwhile
+                if (level && community->irqState[n].armed)
+                    gpio->intel_gpio_irq_mask_unmask(pin, false);
+            }
+        }
     }
     gpio->dispatching = false;
 }

@@ -113,7 +113,6 @@ struct intel_community {
     struct intel_padgroup *gpps;
     size_t ngpps;
     bool gpps_alloc;
-    struct intel_padgroup *static_gpps;
     /* Reserved for the core driver */
     IOMemoryMap *mmap;
     IOVirtualAddress regs;
@@ -135,6 +134,7 @@ struct intel_pad_context {
 
 struct intel_community_context {
     uint32_t *intmask;
+    uint32_t *hostown;
 };
 
 struct intel_pinctrl_context {
@@ -145,6 +145,7 @@ struct intel_pinctrl_context {
 /* Additional features supported by the hardware */
 #define PINCTRL_FEATURE_DEBOUNCE    1
 #define PINCTRL_FEATURE_1K_PD       2
+#define PINCTRL_FEATURE_3BIT_PAD_OWN 4
 
 /**
  * PIN_GROUP - Declare a pin group
@@ -230,7 +231,6 @@ protected:
     UInt32 intel_gpio_is_requested(int base, unsigned int size);
     void intel_pinctrl_resume();
 
-    void intel_gpio_pin_irq_handler(unsigned hw_pin);
 
  protected:
     void free() override;

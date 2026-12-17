@@ -169,7 +169,7 @@ static void amdSpuriousPinIsDisabled() {
     AMD d;
     d.pin(20) = ENABLE | MASK;
     d.fire(20);
-    CHECK(!(d.pin(20) & ENABLE));
+    CHECK(!(d.pin(20) & MASK));
 }
 
 static void amdHighestPin() {
@@ -187,14 +187,16 @@ static void amdInterruptType() {
     CHECK(d.gpio->getInterruptType(9, &t) == 0 && t == kIOInterruptTypeEdge);
 }
 
-static void amdVectorStaysOnForOtherPins() {
+static void amdVectorStaysOn() {
     AMD d; int a = 0, b = 0;
     CHECK(d.arm(9, IRQ_TYPE_LEVEL_LOW, &a));
     CHECK(d.arm(12, IRQ_TYPE_LEVEL_LOW, &b));
     CHECK(d.gpio->disableInterrupt(12) == 0);
     CHECK(d.nub.lineEnabled);
     CHECK(d.gpio->disableInterrupt(9) == 0);
-    CHECK(!d.nub.lineEnabled);
+    CHECK(d.nub.lineEnabled);
+    CHECK(d.gpio->unregisterInterrupt(9) == 0 && d.gpio->unregisterInterrupt(12) == 0);
+    CHECK(!d.nub.lineEnabled && !d.nub.lineRegistered);
 }
 
 static void amdLostEoiIsSent() {
@@ -236,6 +238,106 @@ static void amdSleepWake() {
     CHECK((d.pin(183) & ~STATUS) == before);
 }
 
+// What the pin looks like while the client's handler runs, and a client that disables it there
+struct Probe {
+    uint32_t* reg;
+    uint32_t seen;
+    void (*inside)(Probe*);
+    void* gpio;
+    int pin;
+};
+static void probing(OSObject*, void* context, IOService*, int) {
+    auto* p = static_cast<Probe*>(context);
+    p->seen = *p->reg;
+    if (p->inside)
+        p->inside(p);
+}
+
+static void intelSetsUpGpioMode() {
+    Intel<VoodooGPIOCannonLakeLP> d;
+    int n = 0;
+    *d.padcfg(3) = (1u << 10) | (1u << 9) | (1u << 20) | (1u << 19);  // native mode, RX off, routed to IOxAPIC and SCI
+    CHECK(d.arm(3, IRQ_TYPE_LEVEL_LOW, &n));
+    CHECK(*d.padcfg(3) == ((1u << 23) | (1u << 8)));  // inverted level, GPIO input only
+}
+
+static void intelDispatch(int type, bool clientDisables) {
+    Intel<VoodooGPIOCannonLakeLP> d;
+    CHECK(d.gpio->setInterruptTypeForPin(3, type) == 0);
+    Probe p = {&d.ie(3), 0, nullptr, d.gpio, 3};
+    if (clientDisables)
+        p.inside = [](Probe* q) { static_cast<VoodooGPIOCannonLakeLP*>(q->gpio)->disableInterrupt(q->pin); };
+    CHECK(d.gpio->registerInterrupt(3, d.gpio, probing, &p) == 0);
+    CHECK(d.gpio->enableInterrupt(3) == 0);
+    intel_community* c = &d.gpio->communities[0];
+    *d.reg(c, c->is_offset) = 1u << 3;
+    d.gpio->dispatchIRQ(d.gpio, nullptr, 0);
+    const bool level = type == IRQ_TYPE_LEVEL_LOW;
+    CHECK(!!(p.seen & (1u << 3)) == !level);
+    CHECK(!!(d.ie(3) & (1u << 3)) == !clientDisables);
+}
+
+static void intelMasksUnownedInterrupt() {
+    Intel<VoodooGPIOCannonLakeLP> d;
+    int n = 0;
+    CHECK(d.arm(3, IRQ_TYPE_EDGE_FALLING, &n));
+    intel_community* c = &d.gpio->communities[0];
+    d.ie(3) |= 1u << 5;
+    *d.reg(c, c->is_offset) = 1u << 5;
+    d.gpio->dispatchIRQ(d.gpio, nullptr, 0);
+    CHECK(n == 0);
+    CHECK(d.ie(3) == (1u << 3));
+}
+
+// A pad the firmware routed to the IOxAPIC is restored although no client registered it
+static void intelRestoresDirectIrqPad() {
+    Intel<VoodooGPIOCannonLakeLP> d;
+    const uint32_t direct = (1u << 20) | (1u << 23) | (1u << 8);
+    *d.padcfg(4) = direct;
+    d.sleepWake(4, 0x100);
+    CHECK(*d.padcfg(4) == direct);
+}
+
+static void intelThreeBitPadOwn() {
+    Intel<VoodooGPIOCannonLakeLP> d;
+    intel_community* c = &d.gpio->communities[0];
+    c->features |= PINCTRL_FEATURE_3BIT_PAD_OWN;
+    CHECK(d.gpio->intel_pad_owned_by_host(3));
+    *d.reg(c, c->padown_offset + 3 * 4) = 1;
+    CHECK(!d.gpio->intel_pad_owned_by_host(3));
+}
+
+static void amdLevelCallback() {
+    for (int disables = 0; disables < 2; disables++) {
+        AMD d;
+        CHECK(d.gpio->setInterruptTypeForPin(9, IRQ_TYPE_LEVEL_LOW) == 0);
+        Probe p = {&d.pin(9), 0, nullptr, d.gpio, 9};
+        if (disables)
+            p.inside = [](Probe* q) { static_cast<VoodooGPIOAMD*>(q->gpio)->disableInterrupt(q->pin); };
+        CHECK(d.gpio->registerInterrupt(9, d.gpio, probing, &p) == 0);
+        CHECK(d.gpio->enableInterrupt(9) == 0);
+        d.fire(9);
+        CHECK(!(p.seen & MASK));
+        CHECK(!!(d.pin(9) & MASK) == !disables);
+    }
+}
+
+// Suspend masks pins that are not wake sources and drops debounce; pins nobody uses are left alone
+static void amdSleepMasks() {
+    AMD d;
+    int n = 0;
+    d.pin(9) = 0xa5;
+    CHECK(d.arm(9, IRQ_TYPE_LEVEL_LOW, &n));
+    d.gpio->setPowerState(0, d.gpio);
+    CHECK(!(d.pin(9) & MASK));
+    CHECK(!(d.pin(9) & (3u << 5)));
+    d.pin(30) = 0x1234;
+    d.gpio->setPowerState(1, d.gpio);
+    CHECK(d.pin(9) & MASK);
+    CHECK((d.pin(9) & 0xff) == 0xa5);
+    CHECK(d.pin(30) == 0x1234);
+}
+
 int main() {
 #define P(c) platform<c>(#c); restart<c>()
     P(VoodooGPIOSunrisePointLP); P(VoodooGPIOSunrisePointH); P(VoodooGPIOCannonLakeLP); P(VoodooGPIOCannonLakeH);
@@ -245,6 +347,13 @@ int main() {
     resumeRestores<VoodooGPIOSunrisePointLP>();
     resumeRestores<VoodooGPIOCannonLakeLP>();
     printf(" intel\n");
+    intelSetsUpGpioMode();
+    intelDispatch(IRQ_TYPE_LEVEL_LOW, false);
+    intelDispatch(IRQ_TYPE_LEVEL_LOW, true);
+    intelDispatch(IRQ_TYPE_EDGE_FALLING, false);
+    intelMasksUnownedInterrupt();
+    intelRestoresDirectIrqPad();
+    intelThreeBitPadOwn();
     maskingOnePinKeepsOthers();
     startMasksFirmwareEnables();
     printf(" amd\n");
@@ -253,7 +362,9 @@ int main() {
     amdSpuriousPinIsDisabled();
     amdHighestPin();
     amdInterruptType();
-    amdVectorStaysOnForOtherPins();
+    amdVectorStaysOn();
+    amdLevelCallback();
+    amdSleepMasks();
     amdLostEoiIsSent();
     amdStopWithClients();
     amdSleepWake();
