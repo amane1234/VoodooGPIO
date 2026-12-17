@@ -31,6 +31,7 @@
 				<string>AMD0030</string>
 				<string>AMDI0030</string>
 				<string>AMDI0031</string>
+				<string>AMDI0033</string>
 			</array>
 			<key>IOProviderClass</key>
 			<string>IOService</string>
