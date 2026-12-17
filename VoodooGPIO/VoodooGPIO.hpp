@@ -54,7 +54,7 @@ struct pinctrl_pin_desc {
 #define BITS_PER_LONG 32
 #endif
 
-#define BIT(x) 1UL << x
+#define BIT(x) (1UL << (x))
 #define GENMASK(h, l) \
 (((~0UL) << (l)) & (~0UL >> (BITS_PER_LONG - 1 - (h))))
 

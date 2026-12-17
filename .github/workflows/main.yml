@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      # The project looks for MacKernelSDK two directories above itself
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: src/VoodooGPIO
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: MacKernelSDK
+      - name: Host tests
+        run: make -C src/VoodooGPIO/Tests test
+      - name: Build kext
+        run: |
+          cd src/VoodooGPIO
+          for configuration in Debug Release; do
+            xcodebuild -project VoodooGPIO.xcodeproj -configuration $configuration -sdk macosx CODE_SIGNING_ALLOWED=NO build
+          done

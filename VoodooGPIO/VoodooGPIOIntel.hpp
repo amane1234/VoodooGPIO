@@ -113,6 +113,7 @@ struct intel_community {
     struct intel_padgroup *gpps;
     size_t ngpps;
     bool gpps_alloc;
+    struct intel_padgroup *static_gpps;
     /* Reserved for the core driver */
     IOMemoryMap *mmap;
     IOVirtualAddress regs;
@@ -184,7 +185,6 @@ protected:
 
  private:
     struct intel_pinctrl_context context;
-    UInt32 nInactiveCommunities;
     GPIOParentInterrupt* parentIRQ = nullptr;
     unsigned armedCount = 0;
     bool stopping = false;
@@ -230,7 +230,6 @@ protected:
     UInt32 intel_gpio_is_requested(int base, unsigned int size);
     void intel_pinctrl_resume();
 
-    void intel_gpio_community_irq_handler(struct intel_community *community, bool *firstdelay);
     void intel_gpio_pin_irq_handler(unsigned hw_pin);
 
  protected:

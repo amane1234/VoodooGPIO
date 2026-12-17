@@ -1636,16 +1636,24 @@ private:
     int irq {-1};
     IOMemoryMap *mmap = nullptr;
     IOVirtualAddress base {0};
+    IOSimpleLock *lock = nullptr;
+    unsigned nirqs {0};          // highest pin number + 1
+    bool *pinEnabled = nullptr;
+    unsigned registeredCount {0};
+    unsigned enabledCount {0};
+    volatile SInt32 inHandler {0};
+    volatile SInt32 handlerEntries {0};
+
+    bool isValidPin(int pin) const { return pin >= 0 && static_cast<unsigned>(pin) < nirqs; }
+    void amd_gpio_update(unsigned pin, UInt32 clear, UInt32 set);
     unsigned *interruptTypes = nullptr;
     OSObject **pinInterruptActionOwners = nullptr;
     IOInterruptAction *pinInterruptAction = nullptr;
     void **pinInterruptRefcons = nullptr;
 
-    void amd_gpio_irq_enable(unsigned pin);
+    bool amd_gpio_irq_enable(unsigned pin);
     void amd_gpio_irq_disable(unsigned pin);
-    void amd_gpio_irq_mask(unsigned pin);
     void amd_gpio_irq_unmask(unsigned pin);
-    int amd_gpio_irq_set_wake(unsigned pin, unsigned int on);
     void amd_gpio_irq_eoi();
     int amd_gpio_irq_set_type(unsigned pin, unsigned int type);
     bool do_amd_gpio_irq_handler(int irq);
@@ -1654,6 +1662,9 @@ private:
     int amd_gpio_resume();
 
     void InterruptOccurred(void *refCon, IOService *nub, int source);
+
+protected:
+    void free() override;
 
  public:
     IOReturn getInterruptType(int pin, int *interruptType) override;

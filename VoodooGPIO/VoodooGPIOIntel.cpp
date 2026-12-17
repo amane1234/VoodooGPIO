@@ -367,6 +367,8 @@ bool VoodooGPIOIntel::intel_pinctrl_add_padgroups(intel_community *community) {
     struct intel_padgroup *gpps;
     unsigned padown_num = 0;
     size_t ngpps;
+    // Pins of this community not yet given to a group (npins is the whole controller's count)
+    size_t remaining = community->npins;
 
     if (community->gpps)
         ngpps = community->ngpps;
@@ -382,9 +384,9 @@ bool VoodooGPIOIntel::intel_pinctrl_add_padgroups(intel_community *community) {
             unsigned gpp_size = community->gpp_size;
             gpps[i].reg_num = i;
             gpps[i].base = community->pin_base + i * gpp_size;
-            gpps[i].size = (UInt32)min(gpp_size, npins);
+            gpps[i].size = (UInt32)min(gpp_size, remaining);
             gpps[i].gpio_base = 0;
-            npins -= gpps[i].size;
+            remaining -= gpps[i].size;
         }
 
         if (gpps[i].size > 32) {
@@ -408,6 +410,7 @@ bool VoodooGPIOIntel::intel_pinctrl_add_padgroups(intel_community *community) {
         else
             padown_num += DIV_ROUND_UP(gpps[i].size * 4, 32);
     }
+    community->static_gpps = community->gpps;
     community->gpps = gpps;
     community->ngpps = ngpps;
     community->gpps_alloc = true;
@@ -725,8 +728,6 @@ bool VoodooGPIOIntel::start(IOService *provider) {
         }
         memset(communities[i].pinInterruptRefcons, 0, sizeof(void *) * communities[i].npins);
     }
-    nInactiveCommunities = (UInt32)ncommunities - 1;
-
     registered_pin_list = OSArray::withCapacity(2);
     if (!registered_pin_list) {
         stop(provider);
@@ -737,6 +738,9 @@ bool VoodooGPIOIntel::start(IOService *provider) {
         stop(provider);
         return false;
     }
+
+    // The firmware may leave GPI_IE bits set; nobody would acknowledge those interrupts
+    intel_gpio_irq_init();
 
     isInterruptBusy = false;
     controllerIsAwake = true;
@@ -795,6 +799,9 @@ void VoodooGPIOIntel::stop(IOService *provider) {
     for (int i = 0; i < ncommunities; i++) {
         if (communities[i].gpps_alloc) {
             IOSafeDeleteNULL(communities[i].gpps, intel_padgroup, communities[i].ngpps);
+            // The platform table is static: put it back so that the driver can be started again
+            communities[i].gpps = communities[i].static_gpps;
+            communities[i].gpps_alloc = false;
         }
 
         IOSafeDeleteNULL(communities[i].pinInterruptActionOwners, OSObject*, communities[i].npins);
@@ -849,51 +856,6 @@ IOReturn VoodooGPIOIntel::setPowerState(unsigned long powerState, IOService* wha
         });
     }
     return kIOPMAckImplied;
-}
-
-void VoodooGPIOIntel::intel_gpio_community_irq_handler(struct intel_community *community, bool *firstdelay) {
-    for (int gpp = 0; gpp < community->ngpps; gpp++) {
-        const struct intel_padgroup *padgrp = &community->gpps[gpp];
-
-        unsigned padno = padgrp->base - community->pin_base;
-        if (padno >= community->npins)
-            break;
-
-        unsigned long pending, enabled;
-
-        pending = readl(community->regs + community->is_offset + padgrp->reg_num * 4);
-        enabled = readl(community->regs + community->ie_offset +
-                        padgrp->reg_num * 4);
-
-        /* Only interrupts that are enabled */
-        pending &= enabled;
-
-        if (!pending)
-            continue;
-
-        for (int i = 0; i < 32; i++) {
-            bool isPin = (pending >> i) & 0x1;
-            if (isPin) {
-                unsigned pin = padno + i;
-                if (pin >= community->npins)
-                    break;
-
-                OSObject *owner = community->pinInterruptActionOwners[pin];
-                if (owner) {
-                    IOInterruptAction handler = community->pinInterruptAction[pin];
-                    void *refcon = community->pinInterruptRefcons[pin];
-                    handler(owner, refcon, this, pin - padgrp->base + padgrp->gpio_base);
-                    if (*firstdelay) {
-                        *firstdelay = false;
-                        IODelay(25 * nInactiveCommunities);  // Reduce CPU load. 25~30us per inactive community was reasonable.
-                    }
-                }
-
-                if (community->interruptTypes[pin] & IRQ_TYPE_LEVEL_MASK)
-                    intel_gpio_irq_mask_unmask(community->pin_base + pin, false); // For Level interrupts, we need to clear the interrupt status or we get too many interrupts
-            }
-        }
-    }
 }
 
 void VoodooGPIOIntel::intel_gpio_pin_irq_handler(unsigned hw_pin) {
