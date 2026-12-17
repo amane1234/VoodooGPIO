@@ -374,10 +374,6 @@ IOReturn VoodooGPIOAMD::setInterruptTypeForPin(int pin, int type) {
 bool VoodooGPIOAMD::start(IOService *provider) {
     this->pins = kerncz_pins;
     this->npins = ARRAY_SIZE(kerncz_pins);
-    this->groups = kerncz_groups;
-    this->ngroups = ARRAY_SIZE(kerncz_groups);
-    this->functions = pmx_functions;
-    this->nfunctions = ARRAY_SIZE(pmx_functions);
 
     IOLog("%s::Loading GPIO Data for AMD\n", this->getName());
 
