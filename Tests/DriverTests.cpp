@@ -92,6 +92,21 @@ template <class D> void resumeRestores() {
     CHECK(*d.padcfg(3) == before);
 }
 
+// Skylake-H as in pinctrl-sunrisepoint: GPIO numbers skip 24 per group from GPP_F on, though GPP_E has 13 pads
+static void sptHLayout() {
+    Intel<VoodooGPIOSunrisePointH> d;
+    auto* g = d.gpio;
+    CHECK(g->intel_gpio_to_pin(108, nullptr, nullptr) == 108);
+    CHECK(g->intel_gpio_to_pin(109, nullptr, nullptr) == -1);
+    CHECK(g->intel_gpio_to_pin(120, nullptr, nullptr) == 109);
+    CHECK(g->intel_gpio_to_pin(192, nullptr, nullptr) == 181);
+    intel_community* c = &g->communities[1];
+    *d.reg(c, 0x20 + 8 * 4) = 1;  // PAD_OWN of GPP_F: three registers each for C and D, two for E
+    CHECK(!g->intel_pad_owned_by_host(109));
+    *d.reg(c, 0x90 + 3 * 8) = 1;  // PADCFGLOCK of GPP_F
+    CHECK(!g->intel_pad_is_unlocked(109));
+}
+
 static void maskingOnePinKeepsOthers() {
     Intel<VoodooGPIOCannonLakeLP> d;
     int a = 0, b = 0;
@@ -681,6 +696,7 @@ int main() {
     intelThreeBitPadOwn();
     maskingOnePinKeepsOthers();
     startMasksFirmwareEnables();
+    sptHLayout();
     printf(" amd\n");
     amdKeepsUnrelatedBits();
     amdEdgePinStaysEnabled();

@@ -11,21 +11,29 @@
 #include "VoodooGPIOIntel.hpp"
 
 #define SPT_PAD_OWN     0x020
-#define SPT_PADCFGLOCK  0x0a0
+#define SPT_PADCFGLOCK  0x090
 #define SPT_HOSTSW_OWN  0x0d0
 #define SPT_GPI_IE      0x120
 
-#define SPT_COMMUNITY(b, s, e)              \
+#define SPT_GPP(r, s, e, g)                 \
+{                                           \
+    .reg_num = (r),                         \
+    .base = (s),                            \
+    .size = ((e) - (s) + 1),                \
+    .gpio_base = (g),                       \
+}
+
+#define SPT_COMMUNITY(b, s, e, g)           \
 {                                           \
     .barno = (b),                           \
     .padown_offset = SPT_PAD_OWN,           \
     .padcfglock_offset = SPT_PADCFGLOCK,    \
     .hostown_offset = SPT_HOSTSW_OWN,       \
     .ie_offset = SPT_GPI_IE,                \
-    .gpp_size = 24,                         \
-    .gpp_num_padown_regs = 4,               \
     .pin_base = (s),                        \
     .npins = ((e) - (s) + 1),               \
+    .gpps = (g),                            \
+    .ngpps = ARRAY_SIZE(g),                 \
 }
 
 static struct pinctrl_pin_desc spth_pins[] = {
@@ -272,10 +280,28 @@ static struct intel_function spth_functions[] = {
     FUNCTION((char *)"i2c2", spth_i2c2_groups),
 };
 
+static struct intel_padgroup spth_community0_gpps[] = {
+    SPT_GPP(0, 0, 23, 0),       /* GPP_A */
+    SPT_GPP(1, 24, 47, 24),     /* GPP_B */
+};
+
+static struct intel_padgroup spth_community1_gpps[] = {
+    SPT_GPP(0, 48, 71, 48),     /* GPP_C */
+    SPT_GPP(1, 72, 95, 72),     /* GPP_D */
+    SPT_GPP(2, 96, 108, 96),    /* GPP_E */
+    SPT_GPP(3, 109, 132, 120),  /* GPP_F */
+    SPT_GPP(4, 133, 156, 144),  /* GPP_G */
+    SPT_GPP(5, 157, 180, 168),  /* GPP_H */
+};
+
+static struct intel_padgroup spth_community3_gpps[] = {
+    SPT_GPP(0, 181, 191, 192),  /* GPP_I */
+};
+
 static struct intel_community spth_communities[] = {
-    SPT_COMMUNITY(0, 0, 47),
-    SPT_COMMUNITY(1, 48, 180),
-    SPT_COMMUNITY(2, 181, 191),
+    SPT_COMMUNITY(0, 0, 47, spth_community0_gpps),
+    SPT_COMMUNITY(1, 48, 180, spth_community1_gpps),
+    SPT_COMMUNITY(2, 181, 191, spth_community3_gpps),
 };
 
 class VoodooGPIOSunrisePointH : public VoodooGPIOIntel {
