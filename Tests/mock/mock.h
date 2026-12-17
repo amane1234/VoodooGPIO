@@ -15,6 +15,9 @@ enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnNoInterrupt, kIOReturn
        kIOReturnBadArgument, kIOReturnNotReady, kIOReturnIOError, kIOReturnUnsupported };
 enum { kIOInterruptTypeEdge = 0, kIOInterruptTypeLevel = 1, kIOPMPowerOn = 2, kIOPMAckImplied = 0 };
 
+inline void (*mockOnWrite)(uint32_t, uintptr_t) = nullptr;
+#define VOODOOGPIO_WRITE_HOOK(value, addr) do { if (mockOnWrite) mockOnWrite((value), (addr)); } while (0)
+
 #define IOLog(...) do { if (getenv("MOCK_LOG")) printf(__VA_ARGS__); } while (0)
 #define IODelay(us) do { mockDelay(); } while (0)
 inline void (*mockOnDelay)() = nullptr;

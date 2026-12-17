@@ -34,6 +34,9 @@ inline UInt32 readl(IOVirtualAddress addr) {
 }
 
 inline void writel(UInt32 b, IOVirtualAddress addr) {
+#ifdef VOODOOGPIO_WRITE_HOOK
+    VOODOOGPIO_WRITE_HOOK(b, addr);  // host tests record the order of register writes
+#endif
     *(volatile UInt32 *)(addr) = b;
 }
 
