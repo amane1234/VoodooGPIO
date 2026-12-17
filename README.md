@@ -1,1 +1,1 @@
-Original codes for AMD GPIO section were complete disaster, even after some fixes. 
+Original code for AMD GPIO section was a complete disaster, even after some fixes. 
