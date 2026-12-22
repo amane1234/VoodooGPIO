@@ -124,6 +124,7 @@
 			<key>IONameMatch</key>
 			<array>
 				<string>INT345D</string>
+				<string>INT3451</string>
 			</array>
 			<key>IOProviderClass</key>
 			<string>IOService</string>

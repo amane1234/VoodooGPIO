@@ -89,6 +89,9 @@ public:
         chip->irqEnable(pin);
     }
 
+    /* Enabled without touching the hardware: for while it sleeps */
+    void markEnabled(unsigned pin) { pins[pin].enabled = true; }
+
     void disable(Chip *chip, unsigned pin) {
         chip->irqDisable(pin);
         pins[pin].enabled = false;

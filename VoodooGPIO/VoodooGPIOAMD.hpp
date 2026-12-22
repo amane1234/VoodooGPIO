@@ -291,6 +291,17 @@ private:
 
     void InterruptOccurred(void *refCon, IOService *nub, int source);
 
+    // A client unregistering from its handler is in interrupt context, where the gate cannot be taken
+    template <class F> IOReturn gated(F action) {
+        if (!command_gate || !ml_get_interrupts_enabled())
+            return action();
+        return command_gate->runAction([](OSObject*, void* context, void*, void*, void*) -> IOReturn {
+            return (*static_cast<F*>(context))();
+        }, &action);
+    }
+    IOReturn registerPin(int pin, OSObject *target, IOInterruptAction handler, void *refcon);
+    IOReturn unregisterPin(int pin);
+
 protected:
     void free() override;
 

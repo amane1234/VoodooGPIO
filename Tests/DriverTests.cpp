@@ -367,6 +367,73 @@ static void amdSleepMasks() {
     CHECK(d.pin(30) == 0x1234);
 }
 
+// Enabling while asleep is only recorded: the pin stays masked until wake
+static void amdEnableWhileAsleep() {
+    AMD d; int n = 0;
+    CHECK(d.arm(9, IRQ_TYPE_LEVEL_LOW, &n));
+    CHECK(d.gpio->disableInterrupt(9) == 0);
+    d.gpio->setPowerState(0, d.gpio);
+    CHECK(d.gpio->enableInterrupt(9) == 0);
+    CHECK(!(d.pin(9) & (ENABLE | MASK)));
+    d.gpio->setPowerState(1, d.gpio);
+    CHECK((d.pin(9) & (ENABLE | MASK)) == (ENABLE | MASK));
+}
+
+// A pin first claimed while asleep gets its own register back on wake, not whatever saved_regs held
+static void amdRegisterWhileAsleep() {
+    AMD d; int n = 0;
+    d.pin(9) = FIRMWARE;
+    d.gpio->setPowerState(0, d.gpio);
+    CHECK(d.gpio->registerInterrupt(9, d.gpio, handler, &n) == 0);
+    d.gpio->setPowerState(1, d.gpio);
+    CHECK(d.pin(9) == FIRMWARE);
+}
+
+static void amdSleepTwice() {
+    AMD d; int n = 0;
+    d.pin(9) = FIRMWARE;
+    CHECK(d.arm(9, IRQ_TYPE_LEVEL_LOW, &n));
+    d.gpio->setPowerState(0, d.gpio);
+    d.gpio->setPowerState(0, d.gpio);
+    d.gpio->setPowerState(1, d.gpio);
+    CHECK((d.pin(9) & 0xff) == FIRMWARE);
+    CHECK(d.pin(9) & MASK);
+}
+
+// The address of "pin 63" is WAKE_INT_MASTER_REG
+static void amdMasterRegisterIsNoPin() {
+    AMD d; int n = 0;
+    CHECK(d.gpio->setInterruptTypeForPin(63, IRQ_TYPE_LEVEL_LOW) != 0);
+    CHECK(d.gpio->registerInterrupt(63, d.gpio, handler, &n) != 0);
+    d.reg(0xfc) |= MASK;
+    d.fire(60);
+    CHECK(d.reg(0xfc) & MASK);
+}
+
+static void amdDisableUnclaimed() {
+    AMD d;
+    d.pin(20) = ENABLE | MASK;
+    CHECK(d.gpio->disableInterrupt(20) != 0);
+    CHECK(d.pin(20) == (ENABLE | MASK));
+}
+
+// As pinctrl-amd: without _AEI the firmware's S4 wake bits are left to it
+static void amdKeepsS4WakeWithoutAEI() {
+    const uint32_t S3 = 1u << 14, S4 = 1u << 15;
+    for (int aei = 0; aei < 2; aei++) {
+        IOACPIPlatformDevice nub;
+        nub.hasAEI = aei;
+        nub.bars[0].assign(0x400, 0);
+        nub.bars[0][5] = S3 | S4;
+        auto* g = new VoodooGPIOAMD;
+        g->init(nullptr);
+        CHECK(g->start(&nub));
+        CHECK(nub.bars[0][5] == (aei ? 0 : S4));
+        g->stop(&nub);
+        g->release();
+    }
+}
+
 // Every AMD register write of a whole session, in order: a change of structure must not change any of them
 static std::vector<std::pair<uint32_t, uint32_t>> writes;
 static uintptr_t traceBase;
@@ -711,6 +778,12 @@ int main() {
     amdLostEoiIsSent();
     amdStopWithClients();
     amdSleepWake();
+    amdEnableWhileAsleep();
+    amdRegisterWhileAsleep();
+    amdSleepTwice();
+    amdMasterRegisterIsNoPin();
+    amdDisableUnclaimed();
+    amdKeepsS4WakeWithoutAEI();
     amdWriteTrace();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

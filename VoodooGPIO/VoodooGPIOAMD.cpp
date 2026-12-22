@@ -39,6 +39,9 @@
         IOSimpleLockUnlockEnableInterrupt(lock, state_);                        \
     } while (0)
 
+/* The address of "pin 63" is WAKE_INT_MASTER_REG: there is no such pin */
+#define NOT_A_PIN (WAKE_INT_MASTER_REG / 4)
+
 OSDefineMetaClassAndStructors(VoodooGPIOAMD, VoodooGPIO);
 
 void VoodooGPIOAMD::amd_gpio_update(unsigned pin, UInt32 clear, UInt32 set) {
@@ -157,6 +160,8 @@ void VoodooGPIOAMD::do_amd_gpio_irq_handler() {
             UInt32 pin = irqnr + i;
             if (pin >= core.size())
                 break;
+            if (pin == NOT_A_PIN)
+                continue;
 
             core.handle(this, pin, this);
 
@@ -189,6 +194,10 @@ void VoodooGPIOAMD::amd_gpio_irq_init() {
 
     // Like pinctrl-amd only wake bits are cleared; an interrupt left on by the firmware is masked as spurious
     mask = BIT(WAKE_CNTRL_OFF_S0I3) | BIT(WAKE_CNTRL_OFF_S3) | BIT(WAKE_CNTRL_OFF_S4);
+    // Without _AEI the wake sources are the firmware's business: keep its S4 bits
+    IOACPIPlatformDevice *acpi = OSDynamicCast(IOACPIPlatformDevice, getProvider());
+    if (acpi && acpi->validateObject("_AEI") != kIOReturnSuccess)
+        mask &= ~BIT(WAKE_CNTRL_OFF_S4);
 
     for (i = 0; i < this->npins; i++) {
         const unsigned pin = this->pins[i].number;
@@ -198,16 +207,15 @@ void VoodooGPIOAMD::amd_gpio_irq_init() {
     }
 }
 
-/* As pinctrl-amd: only pins in use are saved and restored */
+/* As pinctrl-amd only pins in use are masked and restored; all are saved, for one claimed while asleep */
 int VoodooGPIOAMD::amd_gpio_suspend() {
     const UInt32 wake_mask = BIT(WAKE_CNTRL_OFF_S0I3) | BIT(WAKE_CNTRL_OFF_S3);
 
     for (size_t i = 0; i < this->npins; i++) {
         const unsigned pin = this->pins[i].number;
+        this->saved_regs[i] = readl(this->base + pin * 4) & ~PIN_IRQ_PENDING;
         if (!core.isClaimed(pin))
             continue;
-
-        this->saved_regs[i] = readl(this->base + pin * 4) & ~PIN_IRQ_PENDING;
 
         // Mask interrupts that are not a wake source, and clear debounce, which can keep the system from waking
         UInt32 clear = DB_CNTRl_MASK << DB_CNTRL_OFF;
@@ -267,6 +275,14 @@ IOReturn VoodooGPIOAMD::getInterruptType(int pin, int *interruptType) {
  * @param pin 'Software' pin number (i.e. GpioInt).
  */
 IOReturn VoodooGPIOAMD::registerInterrupt(int pin, OSObject *target, IOInterruptAction handler, void *refcon) {
+    // Gated: two clients starting at once must not both miss being the first
+    return gated([&]() { return registerPin(pin, target, handler, refcon); });
+}
+
+IOReturn VoodooGPIOAMD::registerPin(int pin, OSObject *target, IOInterruptAction handler, void *refcon) {
+    if (pin == NOT_A_PIN)
+        return kIOReturnNoInterrupt;
+
     IOReturn ret = core.claim(pin, target, handler, refcon);
     if (ret != kIOReturnSuccess)
         return ret;
@@ -286,6 +302,10 @@ IOReturn VoodooGPIOAMD::registerInterrupt(int pin, OSObject *target, IOInterrupt
  * @param pin 'Software' pin number (i.e. GpioInt).
  */
 IOReturn VoodooGPIOAMD::unregisterInterrupt(int pin) {
+    return gated([&]() { return unregisterPin(pin); });
+}
+
+IOReturn VoodooGPIOAMD::unregisterPin(int pin) {
     if (!core.isClaimed(pin))
         return kIOReturnNoInterrupt;
 
@@ -310,8 +330,14 @@ IOReturn VoodooGPIOAMD::enableInterrupt(int pin) {
         return kIOReturnNoInterrupt;
 
     // The trigger was programmed by setInterruptTypeForPin(); clients enable after every read
-    core.enable(this, pin);
+    // Asleep the request is only recorded, amd_gpio_resume() writes it; the shared vector is still enabled
+    if (controllerIsAwake)
+        core.enable(this, pin);
+    else
+        core.markEnabled(pin);
     IOReturn ret = this->getProvider()->enableInterrupt(0);
+    if (!controllerIsAwake)
+        return ret;
 
     /*
      * If an interrupt was delivered while the vector was disabled, the handler never ran and
@@ -346,7 +372,7 @@ IOReturn VoodooGPIOAMD::enableInterrupt(int pin) {
  * @param pin 'Software' pin number (i.e. GpioInt).
  */
 IOReturn VoodooGPIOAMD::disableInterrupt(int pin) {
-    if (!core.isValid(pin))
+    if (!core.isClaimed(pin))
         return kIOReturnNoInterrupt;
 
     core.disable(this, pin);
@@ -359,7 +385,7 @@ IOReturn VoodooGPIOAMD::disableInterrupt(int pin) {
  * @param type Interrupt type to set for specified pin.
  */
 IOReturn VoodooGPIOAMD::setInterruptTypeForPin(int pin, int type) {
-    if (!core.isValid(pin))
+    if (!core.isValid(pin) || pin == NOT_A_PIN)
         return kIOReturnNoInterrupt;
     if (type != IRQ_TYPE_EDGE_RISING && type != IRQ_TYPE_EDGE_FALLING && type != IRQ_TYPE_EDGE_BOTH &&
         type != IRQ_TYPE_LEVEL_HIGH && type != IRQ_TYPE_LEVEL_LOW)
@@ -504,6 +530,9 @@ IOReturn VoodooGPIOAMD::setPowerState(unsigned long powerState, IOService *whatD
         return kIOPMAckImplied;
 
     if (powerState == 0) {
+        // Saving twice would replace the saved registers with the masked ones
+        if (!this->controllerIsAwake)
+            return kIOPMAckImplied;
         this->controllerIsAwake = false;
 
         this->amd_gpio_suspend();
