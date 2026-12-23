@@ -11,6 +11,7 @@
 #define VoodooGPIOPinCore_hpp
 
 #include "VoodooGPIO.hpp"
+#include "VoodooGPIOCore.h"
 
 struct gpio_pin_state {
     OSObject *owner;            // nullptr: nobody has registered the pin
@@ -19,6 +20,11 @@ struct gpio_pin_state {
     unsigned type;              // IRQ_TYPE_*
     bool enabled;
 };
+
+// vg_pins_* work on this table: VoodooGPIOCoreRust/src/pins.rs declares the same layout
+static_assert(offsetof(gpio_pin_state, action) == sizeof(void *) && offsetof(gpio_pin_state, refcon) == 2 * sizeof(void *) &&
+              offsetof(gpio_pin_state, type) == 3 * sizeof(void *) && sizeof(gpio_pin_state) == 4 * sizeof(void *),
+              "gpio_pin_state layout");
 
 /*
  * Chip provides, for pins below the count given to init():
@@ -59,27 +65,28 @@ public:
     bool isEnabled(unsigned pin) const { return pins[pin].enabled; }
 
     IOReturn claim(int pin, OSObject *target, IOInterruptAction action, void *refcon) {
+        // There is no lock after release()
         if (!isValid(pin))
             return kIOReturnNoInterrupt;
-        if (!target || !action)
-            return kIOReturnBadArgument;
 
         IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        const bool taken = pins[pin].owner;
-        if (!taken) {
-            pins[pin].owner = target;
-            pins[pin].action = action;
-            pins[pin].refcon = refcon;
+        const int result = vg_pins_claim(pins, npins, pin, target, reinterpret_cast<void *>(action), refcon);
+        if (result == VG_PIN_CLAIMED)
             ++registered;
-        }
         IOSimpleLockUnlockEnableInterrupt(lock, state);
-        return taken ? kIOReturnNoResources : kIOReturnSuccess;
+
+        switch (result) {
+        case VG_PIN_CLAIMED: return kIOReturnSuccess;
+        case VG_PIN_TAKEN:   return kIOReturnNoResources;
+        case VG_PIN_BAD_ARG: return kIOReturnBadArgument;
+        default:             return kIOReturnNoInterrupt;
+        }
     }
 
     /* Gives a claimed pin back; the caller has already disabled it */
     void unclaim(unsigned pin) {
         IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        memset(&pins[pin], 0, sizeof(pins[pin]));
+        vg_pins_unclaim(pins, npins, pin);
         --registered;
         IOSimpleLockUnlockEnableInterrupt(lock, state);
     }
