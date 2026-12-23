@@ -84,6 +84,8 @@ public:
 
     /* Gives a claimed pin back; the caller has already disabled it */
     void unclaim(unsigned pin) {
+        if (!isValid(pin))
+            return;
         IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
         vg_pins_unclaim(&pins[pin]);
         --registered;
