@@ -70,44 +70,10 @@ void VoodooGPIOAMD::amd_gpio_irq_eoi() {
 }
 
 int VoodooGPIOAMD::irqSetType(unsigned pin, unsigned int type) {
-    int ret = 0;
-
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-    UInt32 pin_reg = readl(this->base + pin*4);
+    UInt32 pin_reg;
+    int ret = vg_amd_irq_type_bits(readl(this->base + pin*4), type, &pin_reg);
 
-    switch (type & IRQ_TYPE_SENSE_MASK) {
-    case IRQ_TYPE_EDGE_RISING:
-        pin_reg &= ~BIT(LEVEL_TRIG_OFF);
-        pin_reg &= ~(ACTIVE_LEVEL_MASK << ACTIVE_LEVEL_OFF);
-        pin_reg |= ACTIVE_HIGH << ACTIVE_LEVEL_OFF;
-        break;
-    case IRQ_TYPE_EDGE_FALLING:
-        pin_reg &= ~BIT(LEVEL_TRIG_OFF);
-        pin_reg &= ~(ACTIVE_LEVEL_MASK << ACTIVE_LEVEL_OFF);
-        pin_reg |= ACTIVE_LOW << ACTIVE_LEVEL_OFF;
-        break;
-    case IRQ_TYPE_EDGE_BOTH:
-        pin_reg &= ~BIT(LEVEL_TRIG_OFF);
-        pin_reg &= ~(ACTIVE_LEVEL_MASK << ACTIVE_LEVEL_OFF);
-        pin_reg |= BOTH_EADGE << ACTIVE_LEVEL_OFF;
-        break;
-    case IRQ_TYPE_LEVEL_HIGH:
-        pin_reg |= LEVEL_TRIGGER << LEVEL_TRIG_OFF;
-        pin_reg &= ~(ACTIVE_LEVEL_MASK << ACTIVE_LEVEL_OFF);
-        pin_reg |= ACTIVE_HIGH << ACTIVE_LEVEL_OFF;
-        break;
-    case IRQ_TYPE_LEVEL_LOW:
-        pin_reg |= LEVEL_TRIGGER << LEVEL_TRIG_OFF;
-        pin_reg &= ~(ACTIVE_LEVEL_MASK << ACTIVE_LEVEL_OFF);
-        pin_reg |= ACTIVE_LOW << ACTIVE_LEVEL_OFF;
-        break;
-    case IRQ_TYPE_NONE:
-        break;
-    default:
-        ret = -1;
-    }
-
-    pin_reg |= CLR_INTR_STAT << INTERRUPT_STS_OFF;
     /*
      * A write to a debounce register can block status generation for all pins for a while, during which
      * INTERRUPT_ENABLE reads as 0. As pinctrl-amd does: enable the pin (masked), wait for the bit to read
@@ -133,28 +99,21 @@ int VoodooGPIOAMD::irqSetType(unsigned pin, unsigned int type) {
 void VoodooGPIOAMD::do_amd_gpio_irq_handler() {
     UInt32 i, irqnr;
     UInt32 regval;
-    UInt64 status, mask;
 
     /* Read the wake status */
-    status = readl(this->base + WAKE_INT_STATUS_REG1);
-    status <<= 32;
-    status |= readl(this->base + WAKE_INT_STATUS_REG0);
+    const UInt32 status1 = readl(this->base + WAKE_INT_STATUS_REG1);
+    const UInt32 status0 = readl(this->base + WAKE_INT_STATUS_REG0);
+    uint64_t status = vg_amd_wake_status(status1, status0);
 
-    /* Bit 0-45 contain the relevant status bits */
-    status &= (1ULL << 46) - 1;
-    UInt32* regs = (UInt32*)this->base;
-    for (mask = 1, irqnr = 0; status; mask <<= 1, regs += 4, irqnr += 4) {
-        if (!(status & mask))
-            continue;
-
-        status &= ~mask;
+    for (int group; (group = vg_amd_next_status_group(&status)) >= 0;) {
+        UInt32* regs = (UInt32*)this->base + group * 4;
+        irqnr = group * 4;
 
         /* Each status bit covers four pins */
         for (i = 0; i < 4; i++) {
             regval = readl((IOVirtualAddress)(regs + i));
 
-            if (!(regval & PIN_IRQ_PENDING) ||
-                !(regval & BIT(INTERRUPT_MASK_OFF)))
+            if (!vg_amd_pin_pending(regval))
                 continue;
 
             UInt32 pin = irqnr + i;
@@ -189,15 +148,13 @@ void VoodooGPIOAMD::do_amd_gpio_irq_handler() {
 }
 
 void VoodooGPIOAMD::amd_gpio_irq_init() {
-    UInt32 pin_reg, mask;
+    UInt32 pin_reg;
     int i;
 
     // Like pinctrl-amd only wake bits are cleared; an interrupt left on by the firmware is masked as spurious
-    mask = BIT(WAKE_CNTRL_OFF_S0I3) | BIT(WAKE_CNTRL_OFF_S3) | BIT(WAKE_CNTRL_OFF_S4);
     // Without _AEI the wake sources are the firmware's business: keep its S4 bits
     IOACPIPlatformDevice *acpi = OSDynamicCast(IOACPIPlatformDevice, getProvider());
-    if (acpi && acpi->validateObject("_AEI") != kIOReturnSuccess)
-        mask &= ~BIT(WAKE_CNTRL_OFF_S4);
+    const UInt32 mask = vg_amd_init_clear(acpi && acpi->validateObject("_AEI") != kIOReturnSuccess);
 
     for (i = 0; i < this->npins; i++) {
         const unsigned pin = this->pins[i].number;
@@ -209,8 +166,6 @@ void VoodooGPIOAMD::amd_gpio_irq_init() {
 
 /* As pinctrl-amd only pins in use are masked and restored; all are saved, for one claimed while asleep */
 int VoodooGPIOAMD::amd_gpio_suspend() {
-    const UInt32 wake_mask = BIT(WAKE_CNTRL_OFF_S0I3) | BIT(WAKE_CNTRL_OFF_S3);
-
     for (size_t i = 0; i < this->npins; i++) {
         const unsigned pin = this->pins[i].number;
         this->saved_regs[i] = readl(this->base + pin * 4) & ~PIN_IRQ_PENDING;
@@ -218,10 +173,7 @@ int VoodooGPIOAMD::amd_gpio_suspend() {
             continue;
 
         // Mask interrupts that are not a wake source, and clear debounce, which can keep the system from waking
-        UInt32 clear = DB_CNTRl_MASK << DB_CNTRL_OFF;
-        if (!(this->saved_regs[i] & wake_mask))
-            clear |= BIT(INTERRUPT_MASK_OFF);
-        amd_gpio_update(pin, clear, 0);
+        amd_gpio_update(pin, vg_amd_suspend_clear(this->saved_regs[i]), 0);
     }
 
     return 0;
@@ -233,13 +185,8 @@ int VoodooGPIOAMD::amd_gpio_resume() {
         if (!core.isClaimed(pin))
             continue;
 
-        this->saved_regs[i] |= readl(this->base + pin * 4) & PIN_IRQ_PENDING;
         // The client may have enabled or disabled the pin since suspend saved it
-        const UInt32 enable = BIT(INTERRUPT_ENABLE_OFF) | BIT(INTERRUPT_MASK_OFF);
-        if (core.isEnabled(pin))
-            this->saved_regs[i] |= enable;
-        else
-            this->saved_regs[i] &= ~enable;
+        this->saved_regs[i] = vg_amd_resume_value(this->saved_regs[i], readl(this->base + pin * 4), core.isEnabled(pin));
         LOCKED(writel(this->saved_regs[i], this->base + pin * 4));
     }
 
