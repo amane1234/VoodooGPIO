@@ -1,6 +1,7 @@
 //! The AMD pin registers, as pinctrl-amd uses them
 
 use core::ffi::c_int;
+use core::mem::MaybeUninit;
 
 const LEVEL_TRIG: u32 = 1 << 8;
 const ACTIVE_LEVEL_OFF: u32 = 9;
@@ -36,10 +37,9 @@ fn irq_type_bits(pin_reg: u32, irq_type: u32) -> Option<u32> {
 
 /// An unknown type leaves the trigger bits as they are: the status bit is cleared all the same
 #[no_mangle]
-pub unsafe extern "C" fn vg_amd_irq_type_bits(pin_reg: u32, irq_type: u32, out: *mut u32) -> c_int {
+pub extern "C" fn vg_amd_irq_type_bits(pin_reg: u32, irq_type: u32, out: &mut MaybeUninit<u32>) -> c_int {
     let bits = irq_type_bits(pin_reg, irq_type);
-    // SAFETY: `out` is writable
-    unsafe { out.write(bits.unwrap_or(pin_reg) | INTERRUPT_STATUS) };
+    out.write(bits.unwrap_or(pin_reg) | INTERRUPT_STATUS);
     if bits.is_some() {
         0
     } else {
@@ -63,9 +63,8 @@ fn next_status_group(status: &mut u64) -> Option<u32> {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn vg_amd_next_status_group(status: *mut u64) -> c_int {
-    // SAFETY: `status` is readable and writable
-    next_status_group(unsafe { &mut *status }).map_or(-1, |group| group as c_int)
+pub extern "C" fn vg_amd_next_status_group(status: &mut u64) -> c_int {
+    next_status_group(status).map_or(-1, |group| group as c_int)
 }
 
 #[no_mangle]

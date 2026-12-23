@@ -1,6 +1,7 @@
 //! Intel pad controllers: pad groups, register offsets and PADCFG0 bits, as pinctrl-intel computes them
 
 use core::ffi::c_int;
+use core::mem::MaybeUninit;
 
 const FEATURE_DEBOUNCE: u32 = 1;
 const FEATURE_1K_PD: u32 = 2;
@@ -54,21 +55,32 @@ pub extern "C" fn vg_intel_revision_features(revision: u32) -> u32 {
     features
 }
 
-fn fill_padgroups(groups: &mut [intel_padgroup], given: Option<&[intel_padgroup]>, pin_base: u32, gpp_size: u32, npins: usize, padown_regs: u32) -> bool {
+fn fill_padgroups(
+    groups: &mut [MaybeUninit<intel_padgroup>],
+    given: Option<&[intel_padgroup]>,
+    pin_base: u32,
+    gpp_size: u32,
+    npins: usize,
+    padown_regs: u32,
+) -> bool {
     let mut padown_num = 0u32;
     // Pins of this community not yet given to a group
     let mut remaining = npins;
-    for (i, group) in groups.iter_mut().enumerate() {
-        match given.and_then(|given| given.get(i)) {
-            Some(given) => *group = *given,
+    for (i, slot) in groups.iter_mut().enumerate() {
+        let mut group = match given.and_then(|given| given.get(i)) {
+            Some(given) => *given,
             None => {
-                group.reg_num = i as u32;
-                group.base = pin_base.wrapping_add((i as u32).wrapping_mul(gpp_size));
-                group.size = (gpp_size as usize).min(remaining) as u32;
-                group.gpio_base = 0;
-                remaining = remaining.wrapping_sub(group.size as usize);
+                let size = (gpp_size as usize).min(remaining);
+                remaining -= size;
+                intel_padgroup {
+                    reg_num: i as u32,
+                    base: pin_base.wrapping_add((i as u32).wrapping_mul(gpp_size)),
+                    size: size as u32,
+                    gpio_base: 0,
+                    padown_num: 0,
+                }
             }
-        }
+        };
         if group.size > 32 {
             return false;
         }
@@ -79,6 +91,7 @@ fn fill_padgroups(groups: &mut [intel_padgroup], given: Option<&[intel_padgroup]
         group.padown_num = padown_num;
         // Older hardware has a fixed number of PAD_OWN registers per group, whatever its size
         padown_num += if padown_regs != 0 { padown_regs } else { (group.size * 4 + 31) / 32 };
+        slot.write(group);
     }
     true
 }
@@ -144,7 +157,7 @@ pub extern "C" fn vg_intel_is_direct_irq(padcfg0: u32) -> bool {
         && (padcfg0 & PMODE_MASK) >> PMODE_SHIFT == PMODE_GPIO
 }
 
-// ---- C ABI over slices ----
+// ---- C ABI over arrays: a pointer and its length become a slice here, the only unsafe code of this module ----
 
 /// # Safety
 /// `groups` is NULL or points to `count` groups.
@@ -157,9 +170,11 @@ unsafe fn slice<'a>(groups: *const intel_padgroup, count: usize) -> &'a [intel_p
     }
 }
 
+/// # Safety
+/// `groups` is NULL or has room for `ngpps` groups (new memory will do), `given` is NULL or has as many elsewhere.
 #[no_mangle]
 pub unsafe extern "C" fn vg_intel_fill_padgroups(
-    groups: *mut intel_padgroup,
+    groups: *mut MaybeUninit<intel_padgroup>,
     ngpps: usize,
     given: *const intel_padgroup,
     pin_base: u32,
@@ -170,26 +185,34 @@ pub unsafe extern "C" fn vg_intel_fill_padgroups(
     if groups.is_null() {
         return false;
     }
-    // SAFETY: the header's contract: `groups` has room for `ngpps`, `given` is NULL or has as many
+    // SAFETY: the caller's contract
     let (groups, given) = unsafe {
         (core::slice::from_raw_parts_mut(groups, ngpps), (!given.is_null()).then(|| slice(given, ngpps)))
     };
     fill_padgroups(groups, given, pin_base, gpp_size, npins, gpp_num_padown_regs)
 }
 
+/// # Safety
+/// As for slice().
 #[no_mangle]
 pub unsafe extern "C" fn vg_intel_group_of_pin(groups: *const intel_padgroup, ngpps: usize, pin: u32) -> i32 {
-    // SAFETY: the header's contract
+    // SAFETY: the caller's contract
     group_of_pin(unsafe { slice(groups, ngpps) }, pin).map_or(-1, |i| i as i32)
 }
 
+/// # Safety
+/// As for slice().
 #[no_mangle]
-pub unsafe extern "C" fn vg_intel_gpio_to_pin(groups: *const intel_padgroup, ngpps: usize, gpio: u32, group: *mut usize) -> i32 {
-    // SAFETY: the header's contract
+pub unsafe extern "C" fn vg_intel_gpio_to_pin(
+    groups: *const intel_padgroup,
+    ngpps: usize,
+    gpio: u32,
+    group: &mut MaybeUninit<usize>,
+) -> i32 {
+    // SAFETY: the caller's contract
     match gpio_to_pin(unsafe { slice(groups, ngpps) }, gpio) {
         Some((pin, index)) => {
-            // SAFETY: `group` is writable
-            unsafe { group.write(index) };
+            group.write(index);
             pin as i32
         }
         None => -1,
@@ -197,23 +220,18 @@ pub unsafe extern "C" fn vg_intel_gpio_to_pin(groups: *const intel_padgroup, ngp
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn vg_intel_padown_field(
+pub extern "C" fn vg_intel_padown_field(
     features: u32,
     padown_offset: u32,
     padno: u32,
-    group: *const intel_padgroup,
+    group: Option<&intel_padgroup>,
     pin: u32,
-    offset: *mut u32,
-    mask: *mut u32,
+    offset: &mut MaybeUninit<u32>,
+    mask: &mut MaybeUninit<u32>,
 ) {
-    // SAFETY: `group` is NULL or valid
-    let group = unsafe { group.as_ref() };
     let (at, bits) = padown_field(features, padown_offset, padno, group, pin);
-    // SAFETY: both are writable
-    unsafe {
-        offset.write(at);
-        mask.write(bits);
-    }
+    offset.write(at);
+    mask.write(bits);
 }
 
 fn padown_field(features: u32, padown_offset: u32, padno: u32, group: Option<&intel_padgroup>, pin: u32) -> (u32, u32) {
@@ -234,8 +252,11 @@ mod tests {
 
     #[test]
     fn groups_and_numbers() {
+        let mut filled = [MaybeUninit::new(intel_padgroup::default()); 3];
+        assert!(fill_padgroups(&mut filled, None, 10, 24, 60, 0));
         let mut groups = [intel_padgroup::default(); 3];
-        assert!(fill_padgroups(&mut groups, None, 10, 24, 60, 0));
+        // SAFETY: every slot was initialised above
+        groups.copy_from_slice(&filled.map(|g| unsafe { g.assume_init() }));
         assert_eq!(groups[2], intel_padgroup { reg_num: 2, base: 58, size: 12, gpio_base: 58, padown_num: 6 });
         assert_eq!(group_of_pin(&groups, 34), Some(1));
         assert_eq!(group_of_pin(&groups, 70), None);

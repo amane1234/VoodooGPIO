@@ -70,7 +70,7 @@ public:
             return kIOReturnNoInterrupt;
 
         IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        const int result = vg_pins_claim(pins, npins, pin, target, reinterpret_cast<void *>(action), refcon);
+        const int result = vg_pins_claim(&pins[pin], target, reinterpret_cast<void *>(action), refcon);
         if (result == VG_PIN_CLAIMED)
             ++registered;
         IOSimpleLockUnlockEnableInterrupt(lock, state);
@@ -78,15 +78,14 @@ public:
         switch (result) {
         case VG_PIN_CLAIMED: return kIOReturnSuccess;
         case VG_PIN_TAKEN:   return kIOReturnNoResources;
-        case VG_PIN_BAD_ARG: return kIOReturnBadArgument;
-        default:             return kIOReturnNoInterrupt;
+        default:             return kIOReturnBadArgument;
         }
     }
 
     /* Gives a claimed pin back; the caller has already disabled it */
     void unclaim(unsigned pin) {
         IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
-        vg_pins_unclaim(pins, npins, pin);
+        vg_pins_unclaim(&pins[pin]);
         --registered;
         IOSimpleLockUnlockEnableInterrupt(lock, state);
     }

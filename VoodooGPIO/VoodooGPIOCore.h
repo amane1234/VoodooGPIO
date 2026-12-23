@@ -88,15 +88,16 @@ uint32_t vg_amd_resume_value(uint32_t saved, uint32_t current, bool enabled);
 /* Wake bits to clear at start; keep_s4: without _AEI the S4 bits are the firmware's */
 uint32_t vg_amd_init_clear(bool keep_s4);
 
-/* ---- The table of claimed pins (gpio_pin_state of VoodooGPIOPinCore.hpp) ---- */
+/* ---- One entry of the table of claimed pins (VoodooGPIOPinCore.hpp) ---- */
 
 #define VG_PIN_CLAIMED  0
-#define VG_PIN_INVALID  1
-#define VG_PIN_BAD_ARG  2
-#define VG_PIN_TAKEN    3
+#define VG_PIN_BAD_ARG  1
+#define VG_PIN_TAKEN    2
 
-int vg_pins_claim(void *pins, uint32_t count, int32_t pin, void *owner, void *action, void *refcon);
-void vg_pins_unclaim(void *pins, uint32_t count, uint32_t pin);
+struct gpio_pin_state;
+
+int vg_pins_claim(struct gpio_pin_state *state, void *owner, void *action, void *refcon);
+void vg_pins_unclaim(struct gpio_pin_state *state);
 
 #ifdef __cplusplus
 }
