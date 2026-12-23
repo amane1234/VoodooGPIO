@@ -818,13 +818,61 @@ template <class D> uint64_t intelTrace() {
     return traceHash;
 }
 
-static void intelWriteTraces() {
+/* The same over the AMD registers: every pin, every type, interrupts, sleep and wake */
+static uint64_t amdTrace() {
+    traceHash = 0xcbf29ce484222325ULL;
+    uint32_t seed = 88675123u;
+    auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    const int types[] = {IRQ_TYPE_LEVEL_LOW, IRQ_TYPE_EDGE_BOTH, IRQ_TYPE_LEVEL_HIGH, IRQ_TYPE_EDGE_RISING,
+                         IRQ_TYPE_EDGE_FALLING, IRQ_TYPE_NONE, 5};
+    for (int round = 0; round < 12; round++) {
+        IOService nub;
+        nub.bars[0].assign(0x400, 0);
+        auto scramble = [&]() {
+            for (auto& word : nub.bars[0])
+                word = round % 2 ? rnd() & rnd() : rnd() | rnd();
+        };
+        scramble();
+        traceBars = &nub.bars;
+        mockOnWrite = hashWrite;
+        auto* g = new VoodooGPIOAMD;
+        g->init(nullptr);
+        CHECK(g->start(&nub));
+        int n = 0;
+        for (int pin = -1; pin < 186; pin += 1 + round / 4) {
+            hashValue(g->setInterruptTypeForPin(pin, types[rnd() % 7]));
+            hashValue(g->registerInterrupt(pin, g, handler, &n));
+            hashValue(g->enableInterrupt(pin));
+            if (rnd() % 4 == 0)
+                hashValue(g->disableInterrupt(pin));
+        }
+        for (int i = 0; i < 4; i++) {
+            scramble();
+            g->InterruptOccurred(nullptr, &nub, 0);
+            hashValue(n);
+        }
+        g->setPowerState(0, g);
+        scramble();
+        for (int pin = 0; pin < 186; pin += 5)
+            hashValue(g->enableInterrupt(pin));
+        g->setPowerState(1, g);
+        for (int pin = 0; pin < 186; pin += 3)
+            hashValue(g->unregisterInterrupt(pin));
+        g->stop(&nub);
+        g->release();
+        mockOnWrite = nullptr;
+    }
+    return traceHash;
+}
+
+static void writeTraces() {
     struct { const char* name; uint64_t hash, expected; } traces[] = {
 #define T(c, expected) {#c, intelTrace<c>(), expected}
         T(VoodooGPIOSunrisePointLP, 0x5bae17feddc950e7ULL), T(VoodooGPIOSunrisePointH, 0x345051c79d19d798ULL), T(VoodooGPIOCannonLakeLP, 0xae229fde85f58924ULL),
         T(VoodooGPIOCannonLakeH, 0xc2cba86b6bf0bcd0ULL), T(VoodooGPIOIceLakeLP, 0x11fcf88822bba0faULL), T(VoodooGPIOTigerLakeLP, 0xf8297bb42a9d13d3ULL),
         T(VoodooGPIOTigerLakeH, 0x63cbeca5124c294eULL), T(VoodooGPIOAlderLakeN, 0xc753a260cb4089b7ULL), T(VoodooGPIOAlderLakeS, 0x4eced77db707eabfULL),
 #undef T
+        {"VoodooGPIOAMD", amdTrace(), 0x4b0473b69ff647baULL},
     };
     for (auto& t : traces) {
         if (getenv("PRINT_TRACE"))
@@ -849,7 +897,7 @@ int main() {
     intelMasksUnownedInterrupt();
     intelRestoresDirectIrqPad();
     intelThreeBitPadOwn();
-    intelWriteTraces();
+    writeTraces();
     maskingOnePinKeepsOthers();
     startMasksFirmwareEnables();
     sptHLayout();
