@@ -745,6 +745,94 @@ static void amdEnableStateAcrossSleep() {
     CHECK((d.pin(12) & (ENABLE | MASK)) == (ENABLE | MASK));
 }
 
+/*
+ * Every register write and result of the Intel driver over random register contents, hashed: all platforms, the
+ * three register layouts (REVID), every GPIO number through setup, dispatch, sleep, a firmware that rewrites the
+ * pads, wake and teardown. The hashes are those of the driver before its calculations moved to Rust.
+ */
+static uint64_t traceHash;
+static std::map<int, std::vector<uint32_t>>* traceBars;
+static void hashValue(uint64_t v) { traceHash = (traceHash ^ v) * 0x100000001b3ULL; }
+static void hashWrite(uint32_t value, uintptr_t addr) {
+    for (auto& [i, bar] : *traceBars) {
+        const uintptr_t base = (uintptr_t)bar.data();
+        if (addr >= base && addr < base + bar.size() * 4) {
+            hashValue(((uint64_t)i << 56) | ((uint64_t)(addr - base) << 32) | value);
+            return;
+        }
+    }
+    CHECK(!"write outside the registers");
+}
+
+template <class D> uint64_t intelTrace() {
+    traceHash = 0xcbf29ce484222325ULL;
+    uint32_t seed = 2463534242u;
+    auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    const uint32_t revisions[] = {0, 0x92u << 16, 0x110u << 16};
+    const int types[] = {IRQ_TYPE_LEVEL_LOW, IRQ_TYPE_EDGE_BOTH, IRQ_TYPE_LEVEL_HIGH, IRQ_TYPE_EDGE_RISING, IRQ_TYPE_EDGE_FALLING};
+    for (int round = 0; round < 12; round++) {
+        IOService nub;
+        auto scramble = [&](uint32_t revision) {
+            for (int i = 0; i < 5; i++) {
+                // half of the bits clear more often than not, so that pads are also owned and unlocked
+                for (auto& word : nub.bars[i])
+                    word = round % 2 ? rnd() & rnd() & rnd() : rnd();
+                nub.bars[i][0] = revision;
+                nub.bars[i][0x00c / 4] = 0x1000;  // PADBAR
+            }
+        };
+        for (int i = 0; i < 5; i++)
+            nub.bars[i].assign(0x1000, 0);
+        scramble(revisions[round % 3]);
+        traceBars = &nub.bars;
+        mockOnWrite = hashWrite;
+        D* g = new D;
+        g->init(nullptr);
+        CHECK(g->start(&nub));
+        int n = 0;
+        for (int gpio = 0; gpio < 520; gpio += 1 + round / 4) {
+            hashValue(g->setInterruptTypeForPin(gpio, types[gpio % 5]));
+            hashValue(g->registerInterrupt(gpio, g, handler, &n));
+            hashValue(g->enableInterrupt(gpio));
+            OSSymbol query{kVoodooGPIOQueryPinIRQType};
+            UInt32 state = 99;
+            hashValue(g->callPlatformFunction(&query, true, (void*)(uintptr_t)gpio, (void*)(uintptr_t)types[(gpio + 1) % 5], &state, nullptr));
+            hashValue(state);
+        }
+        for (int i = 0; i < 5; i++)
+            for (unsigned off = 0x100 / 4; off < 0x300 / 4; off++)
+                nub.bars[i][off] |= rnd();
+        g->dispatchIRQ(g, nullptr, 0);
+        hashValue(n);
+        g->setPowerState(0, g);
+        scramble(revisions[round % 3]);
+        g->setPowerState(1, g);
+        for (int gpio = 0; gpio < 520; gpio += 3) {
+            hashValue(g->disableInterrupt(gpio));
+            hashValue(g->unregisterInterrupt(gpio));
+        }
+        g->stop(&nub);
+        g->release();
+        mockOnWrite = nullptr;
+    }
+    return traceHash;
+}
+
+static void intelWriteTraces() {
+    struct { const char* name; uint64_t hash, expected; } traces[] = {
+#define T(c, expected) {#c, intelTrace<c>(), expected}
+        T(VoodooGPIOSunrisePointLP, 0x5bae17feddc950e7ULL), T(VoodooGPIOSunrisePointH, 0x345051c79d19d798ULL), T(VoodooGPIOCannonLakeLP, 0xae229fde85f58924ULL),
+        T(VoodooGPIOCannonLakeH, 0xc2cba86b6bf0bcd0ULL), T(VoodooGPIOIceLakeLP, 0x11fcf88822bba0faULL), T(VoodooGPIOTigerLakeLP, 0xf8297bb42a9d13d3ULL),
+        T(VoodooGPIOTigerLakeH, 0x63cbeca5124c294eULL), T(VoodooGPIOAlderLakeN, 0xc753a260cb4089b7ULL), T(VoodooGPIOAlderLakeS, 0x4eced77db707eabfULL),
+#undef T
+    };
+    for (auto& t : traces) {
+        if (getenv("PRINT_TRACE"))
+            printf("TRACE %s 0x%llxULL\n", t.name, (unsigned long long)t.hash);
+        CHECK(t.hash == t.expected);
+    }
+}
+
 int main() {
 #define P(c) platform<c>(#c); restart<c>()
     P(VoodooGPIOSunrisePointLP); P(VoodooGPIOSunrisePointH); P(VoodooGPIOCannonLakeLP); P(VoodooGPIOCannonLakeH);
@@ -761,6 +849,7 @@ int main() {
     intelMasksUnownedInterrupt();
     intelRestoresDirectIrqPad();
     intelThreeBitPadOwn();
+    intelWriteTraces();
     maskingOnePinKeepsOthers();
     startMasksFirmwareEnables();
     sptHLayout();
