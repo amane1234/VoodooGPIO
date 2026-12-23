@@ -45,33 +45,11 @@ OSDefineMetaClassAndStructors(GPIOParentInterrupt, IOInterruptEventSource);
  */
 #define GPI_IS              0x100
 
-#define PADOWN_BITS         4
-#define PADOWN_SHIFT(p)     ((p) % 8 * PADOWN_BITS)
-#define PADOWN_MASK(p)      (GENMASK(3, 0) << PADOWN_SHIFT(p))
-#define PADOWN_GPP(p)       ((p) / 8)
 
 /* Offset from pad_regs */
-#define PADCFG0                     0x000
-#define PADCFG0_RXEVCFG_SHIFT       25
-#define PADCFG0_RXEVCFG_MASK        GENMASK(26, 25)
-#define PADCFG0_RXEVCFG_LEVEL       0
-#define PADCFG0_RXEVCFG_EDGE        1
-#define PADCFG0_RXEVCFG_DISABLED    2
-#define PADCFG0_RXEVCFG_EDGE_BOTH   3
-#define PADCFG0_PREGFRXSEL          BIT(24)
-#define PADCFG0_RXINV               BIT(23)
-#define PADCFG0_GPIROUTIOXAPIC      BIT(20)
-#define PADCFG0_GPIROUTSCI          BIT(19)
-#define PADCFG0_GPIROUTSMI          BIT(18)
-#define PADCFG0_GPIROUTNMI          BIT(17)
-#define PADCFG0_PMODE_SHIFT         10
-#define PADCFG0_PMODE_MASK          GENMASK(13, 10)
-#define PADCFG0_GPIORXDIS           BIT(9)
-#define PADCFG0_GPIOTXDIS           BIT(8)
+#define PADCFG0                     0x000    // the other bits of it: VoodooGPIOCoreRust/src/intel.rs
 #define PADCFG0_GPIORXSTATE         BIT(1)
-#define PADCFG0_GPIOTXSTATE         BIT(0)
 
-#define PADCFG0_PMODE_GPIO          0
 
 #define PADCFG1                     0x004
 #define PADCFG1_TERM_UP             BIT(13)
@@ -107,11 +85,9 @@ struct intel_community *VoodooGPIOIntel::intel_get_community(unsigned pin) {
 }
 
 struct intel_padgroup *VoodooGPIOIntel::intel_community_get_padgroup(struct intel_community *community, unsigned pin) {
-    for (int i = 0; i < community->ngpps; i++) {
-        struct intel_padgroup *padgrp = &community->gpps[i];
-        if (pin >= padgrp->base && pin < padgrp->base + padgrp->size)
-            return padgrp;
-    }
+    const int i = vg_intel_group_of_pin(community->gpps, community->ngpps, pin);
+    if (i >= 0)
+        return &community->gpps[i];
 
     TryLog("%s::Failed to find padgroup for pin %u", getName(), pin);
     return NULL;
@@ -119,27 +95,19 @@ struct intel_padgroup *VoodooGPIOIntel::intel_community_get_padgroup(struct inte
 
 IOVirtualAddress VoodooGPIOIntel::intel_get_padcfg(unsigned pin, unsigned reg) {
     struct intel_community *community;
-    unsigned padno;
-    size_t nregs;
 
     community = intel_get_community(pin);
     if (!community)
         return 0;
 
-    padno = pin_to_padno(community, pin);
-    nregs = (community->features & PINCTRL_FEATURE_DEBOUNCE) ? 4 : 2;
-
-    if (reg >= nregs * 4)
-        return 0;
-
-    return community->pad_regs + reg + padno * nregs * 4;
+    const uint32_t offset = vg_intel_padcfg_offset(community->features, pin_to_padno(community, pin), reg);
+    return offset == UINT32_MAX ? 0 : community->pad_regs + offset;
 }
 
 bool VoodooGPIOIntel::intel_pad_owned_by_host(unsigned pin) {
     struct intel_community *community;
-    struct intel_padgroup *padgrp;
-    unsigned gpp, offset, gpp_offset;
-    IOVirtualAddress padown;
+    struct intel_padgroup *padgrp = NULL;
+    uint32_t offset, mask;
 
     community = intel_get_community(pin);
     if (!community)
@@ -147,21 +115,17 @@ bool VoodooGPIOIntel::intel_pad_owned_by_host(unsigned pin) {
     if (!community->padown_offset)
         return true;
 
-    /* New HW generations have extended PAD_OWN registers */
-    if (community->features & PINCTRL_FEATURE_3BIT_PAD_OWN)
-        return !(readl(community->regs + community->padown_offset + pin_to_padno(community, pin) * 4) & 7);
+    /* New HW generations have extended PAD_OWN registers, one per pad */
+    if (!(community->features & PINCTRL_FEATURE_3BIT_PAD_OWN)) {
+        padgrp = intel_community_get_padgroup(community, pin);
+        if (!padgrp)
+            return false;
+    }
 
-    padgrp = intel_community_get_padgroup(community, pin);
-    if (!padgrp)
-        return false;
+    vg_intel_padown_field(community->features, community->padown_offset, pin_to_padno(community, pin), padgrp, pin,
+                          &offset, &mask);
 
-    gpp_offset = padgroup_offset(padgrp, pin);
-    gpp = PADOWN_GPP(gpp_offset);
-
-    offset = community->padown_offset + padgrp->padown_num * 4 + gpp * 4;
-    padown = community->regs + offset;
-
-    return !(readl(padown) & PADOWN_MASK(gpp_offset));
+    return !(readl(community->regs + offset) & mask);
 }
 
 bool VoodooGPIOIntel::intel_pad_acpi_mode(unsigned pin) {
@@ -221,8 +185,6 @@ int VoodooGPIOIntel::intel_pad_locked(unsigned int pin) {
     struct intel_community *community;
     struct intel_padgroup *padgrp;
     unsigned offset, gpp_offset;
-    UInt32 value;
-    int ret = PAD_UNLOCKED;
 
     community = intel_get_community(pin);
     if (!community)
@@ -241,17 +203,11 @@ int VoodooGPIOIntel::intel_pad_locked(unsigned int pin) {
      * the pad is considered unlocked. Any other case means that it is
      * either fully or partially locked.
      */
-    offset = community->padcfglock_offset + 0 + padgrp->reg_num * 8;
-    value = readl(community->regs + offset);
-    if (value & BIT(gpp_offset))
-        ret |= PAD_LOCKED;
+    offset = community->padcfglock_offset + padgrp->reg_num * 8;
+    const UInt32 cfglock = readl(community->regs + offset);
+    const UInt32 cfglocktx = readl(community->regs + offset + 4);
 
-    offset = community->padcfglock_offset + 4 + padgrp->reg_num * 8;
-    value = readl(community->regs + offset);
-    if (value & BIT(gpp_offset))
-        ret |= PAD_LOCKED_TX;
-
-    return ret;
+    return vg_intel_pad_lock(cfglock, cfglocktx, gpp_offset);
 }
 
 bool VoodooGPIOIntel::intel_pad_is_unlocked(unsigned int pin) {
@@ -270,27 +226,18 @@ bool VoodooGPIOIntel::intel_pad_is_unlocked(unsigned int pin) {
 SInt32 VoodooGPIOIntel::intel_gpio_to_pin(UInt32 offset,
                                      struct intel_community **community,
                                      struct intel_padgroup **padgrp) {
-    int i;
-    for (i = 0; i < ncommunities; i++) {
+    for (int i = 0; i < ncommunities; i++) {
         struct intel_community *comm = &communities[i];
-        int j;
-        for (j = 0; j < comm->ngpps; j++) {
-            struct intel_padgroup *pgrp = &comm->gpps[j];
-            if (pgrp->gpio_base < 0)
-                continue;
+        size_t j;
+        const int pin = vg_intel_gpio_to_pin(comm->gpps, comm->ngpps, offset, &j);
+        if (pin < 0)
+            continue;
 
-            if (offset >= pgrp->gpio_base &&
-                offset < pgrp->gpio_base + pgrp->size) {
-                int pin;
-
-                pin = pgrp->base + offset - pgrp->gpio_base;
-                if (community)
-                    *community = comm;
-                if (padgrp)
-                    *padgrp = pgrp;
-                return pin;
-            }
-        }
+        if (community)
+            *community = comm;
+        if (padgrp)
+            *padgrp = &comm->gpps[j];
+        return pin;
     }
 
     TryLog("%s::Failed getting hardware pin for GPIO pin %u", getName(), offset);
@@ -334,23 +281,6 @@ void VoodooGPIOIntel::intel_gpio_irq_mask_unmask(unsigned pin, bool mask) {
  * @param pin Hardware GPIO pin number to set its type.
  * @param type Type to set.
  */
-/* RXEVCFG and RXINV for @type, as intel_gpio_irq_type() in pinctrl-intel chooses them */
-static UInt32 intel_gpio_irq_type_bits(unsigned type) {
-    UInt32 rxevcfg = PADCFG0_RXEVCFG_DISABLED;
-    if ((type & IRQ_TYPE_EDGE_BOTH) == IRQ_TYPE_EDGE_BOTH)
-        rxevcfg = PADCFG0_RXEVCFG_EDGE_BOTH;
-    else if (type & (IRQ_TYPE_EDGE_FALLING | IRQ_TYPE_EDGE_RISING))
-        rxevcfg = PADCFG0_RXEVCFG_EDGE;
-    else if (type & IRQ_TYPE_LEVEL_MASK)
-        rxevcfg = PADCFG0_RXEVCFG_LEVEL;
-
-    const bool invert = type == IRQ_TYPE_EDGE_FALLING || type == IRQ_TYPE_LEVEL_LOW;
-    return (rxevcfg << PADCFG0_RXEVCFG_SHIFT) | (invert ? PADCFG0_RXINV : 0);
-}
-
-/* The bits an interrupt cannot work without: they are checked after writing them */
-#define PADCFG0_IRQ_TYPE_MASK (PADCFG0_RXEVCFG_MASK | PADCFG0_RXINV | PADCFG0_PMODE_MASK | PADCFG0_GPIORXDIS)
-
 bool VoodooGPIOIntel::intel_gpio_irq_set_type(unsigned pin, unsigned type) {
     const auto reg = intel_get_padcfg(pin, PADCFG0);
     if (!reg || !intel_pad_owned_by_host(pin) || intel_pad_acpi_mode(pin)) {
@@ -358,16 +288,14 @@ bool VoodooGPIOIntel::intel_gpio_irq_set_type(unsigned pin, unsigned type) {
         return false;
     }
     const UInt32 before = readl(reg);
-    const UInt32 expected = intel_gpio_irq_type_bits(type);
 
     // GPIO mode, input only, not routed to IOxAPIC, SCI, SMI or NMI (intel_gpio_set_gpio_mode())
-    UInt32 value = before & ~(PADCFG0_IRQ_TYPE_MASK | PADCFG0_GPIROUTIOXAPIC | PADCFG0_GPIROUTSCI |
-                              PADCFG0_GPIROUTSMI | PADCFG0_GPIROUTNMI);
-    value |= (PADCFG0_PMODE_GPIO << PADCFG0_PMODE_SHIFT) | PADCFG0_GPIOTXDIS | expected;
+    const UInt32 value = vg_intel_padcfg0_for_irq(before, type);
     if (value == before)
         return true;
     writel(value, reg);
-    if ((readl(reg) & PADCFG0_IRQ_TYPE_MASK) == expected)
+    // The bits an interrupt cannot work without are checked after writing them
+    if (vg_intel_padcfg0_matches(readl(reg), type))
         return true;
     IOLog("%s::GPIO %u: IRQ type %#x rejected (lock %d)\n", getName(), pin, type, intel_pad_locked(pin));
     return false;
@@ -375,10 +303,7 @@ bool VoodooGPIOIntel::intel_gpio_irq_set_type(unsigned pin, unsigned type) {
 
 bool VoodooGPIOIntel::intel_pinctrl_add_padgroups(intel_community *community) {
     struct intel_padgroup *gpps;
-    unsigned padown_num = 0;
     size_t ngpps;
-    // Pins of this community not yet given to a group (npins is the whole controller's count)
-    size_t remaining = community->npins;
 
     if (community->gpps)
         ngpps = community->ngpps;
@@ -387,52 +312,16 @@ bool VoodooGPIOIntel::intel_pinctrl_add_padgroups(intel_community *community) {
 
     gpps = IONew(intel_padgroup, ngpps);
 
-    for (int i = 0; i < ngpps; i++) {
-        if (community->gpps) {
-            gpps[i] = community->gpps[i];
-        } else {
-            unsigned gpp_size = community->gpp_size;
-            gpps[i].reg_num = i;
-            gpps[i].base = community->pin_base + i * gpp_size;
-            gpps[i].size = (UInt32)min(gpp_size, remaining);
-            gpps[i].gpio_base = 0;
-            remaining -= gpps[i].size;
-        }
-
-        if (gpps[i].size > 32) {
-            IOLog("%s::Invalid GPP size for pad group %d\n", getName(), i);
-            IODelete(gpps, intel_padgroup, ngpps);
-            return false;
-        }
-
-        // Set gpio_base to base if not specified
-        if (!gpps[i].gpio_base)
-            gpps[i].gpio_base = gpps[i].base;
-
-        gpps[i].padown_num = padown_num;
-
-        /*
-         * In older hardware the number of padown registers per
-         * group is fixed regardless of the group size.
-         */
-        if (community->gpp_num_padown_regs)
-            padown_num += community->gpp_num_padown_regs;
-        else
-            padown_num += DIV_ROUND_UP(gpps[i].size * 4, 32);
+    if (!vg_intel_fill_padgroups(gpps, ngpps, community->gpps, community->pin_base, community->gpp_size,
+                                 community->npins, community->gpp_num_padown_regs)) {
+        IOLog("%s::Invalid GPP size for a pad group\n", getName());
+        IODelete(gpps, intel_padgroup, ngpps);
+        return false;
     }
     community->gpps = gpps;
     community->ngpps = ngpps;
     community->gpps_alloc = true;
     return true;
-}
-
-/*
- * The firmware may route a pad straight to the IOxAPIC ("direct IRQ"). No client registers such a pin here, but
- * some firmware restores it wrongly after sleep (https://bugzilla.kernel.org/show_bug.cgi?id=214749).
- */
-static bool intel_gpio_is_direct_irq(UInt32 value) {
-    return (value & PADCFG0_GPIROUTIOXAPIC) && !(value & PADCFG0_GPIORXDIS) && (value & PADCFG0_GPIOTXDIS) &&
-           ((value & PADCFG0_PMODE_MASK) >> PADCFG0_PMODE_SHIFT) == PADCFG0_PMODE_GPIO;
 }
 
 static void intel_gpio_update_reg(IOVirtualAddress reg, UInt32 mask, UInt32 value) {
@@ -460,7 +349,9 @@ bool VoodooGPIOIntel::intel_pinctrl_should_save(unsigned pin) {
         return true;
 
     const auto padcfg = intel_get_padcfg(pin, PADCFG0);
-    return padcfg && intel_gpio_is_direct_irq(readl(padcfg));
+    // The firmware may route a pad straight to the IOxAPIC. No client registers such a pin here, but some firmware
+    // restores it wrongly after sleep (https://bugzilla.kernel.org/show_bug.cgi?id=214749).
+    return padcfg && vg_intel_is_direct_irq(readl(padcfg));
 }
 
 bool VoodooGPIOIntel::intel_pinctrl_pm_init() {
@@ -587,7 +478,7 @@ void VoodooGPIOIntel::intel_pinctrl_resume() {
         const unsigned pin = pins[i].number;
 
         /* If the firmware mangled the register too much, the saved value tells that it was a direct IRQ */
-        if (!pads[i].saved || !(intel_pinctrl_should_save(pin) || intel_gpio_is_direct_irq(pads[i].padcfg0)))
+        if (!pads[i].saved || !(intel_pinctrl_should_save(pin) || vg_intel_is_direct_irq(pads[i].padcfg0)))
             continue;
 
         const UInt32 saved[] = {pads[i].padcfg0, pads[i].padcfg1, pads[i].padcfg2};
@@ -697,12 +588,7 @@ bool VoodooGPIOIntel::start(IOService *provider) {
             return false;
         }
         const UInt32 revision = (value & REVID_MASK) >> REVID_SHIFT;
-        if (revision >= 0x92) {
-            community->features |= PINCTRL_FEATURE_DEBOUNCE;
-            community->features |= PINCTRL_FEATURE_1K_PD;
-        }
-        if (revision >= 0x110)
-            community->features |= PINCTRL_FEATURE_3BIT_PAD_OWN;
+        community->features |= vg_intel_revision_features(revision);
 
         /* Read offset of the pad configuration registers */
         UInt32 padbar = readl(regs + PADBAR);
@@ -1148,7 +1034,7 @@ IOReturn VoodooGPIOIntel::callPlatformFunction(const OSSymbol *functionName, boo
             *state = kVoodooGPIOPinIRQNotHostOwned;
         } else {
             const UInt32 current = readl(reg);
-            const bool matches = (current & PADCFG0_IRQ_TYPE_MASK) == intel_gpio_irq_type_bits(type);
+            const bool matches = vg_intel_padcfg0_matches(current, type);
             *state = (matches || intel_pad_is_unlocked(hw)) ? kVoodooGPIOPinIRQUsable : kVoodooGPIOPinIRQPadLocked;
             IOLog("%s::GPIO %d (pad %d): PADCFG0 %#x, lock %d, IRQ type %#x %s\n", getName(), pin, hw, current,
                   intel_pad_locked(hw), type, *state == kVoodooGPIOPinIRQUsable ? "usable" : "cannot be programmed");

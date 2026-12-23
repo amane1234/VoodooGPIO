@@ -1,0 +1,19 @@
+[package]
+name = "voodoo_gpio_core"
+version = "0.1.0"
+edition = "2021"
+description = "VoodooGPIO register and pin calculations in no_std Rust with the C ABI of VoodooGPIOCore.h"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
+codegen-units = 1
+overflow-checks = false
+
+[profile.dev]
+panic = "abort"

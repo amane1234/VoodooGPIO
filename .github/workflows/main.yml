@@ -21,8 +21,12 @@ jobs:
         with:
           repository: acidanthera/MacKernelSDK
           path: MacKernelSDK
+      - name: Rust target for the kext
+        run: rustup target add x86_64-apple-darwin
       - name: Host tests
-        run: make -C src/VoodooGPIO/Tests test
+        run: |
+          (cd src/VoodooGPIO/VoodooGPIOCoreRust && cargo test --lib)
+          make -C src/VoodooGPIO/Tests test
       - name: Build kext
         run: |
           cd src/VoodooGPIO

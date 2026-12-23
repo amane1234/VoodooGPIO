@@ -10,6 +10,7 @@
 #ifndef VoodooGPIOIntel_h
 #define VoodooGPIOIntel_h
 #include "VoodooGPIO.hpp"
+#include "VoodooGPIOCore.h"    // struct intel_padgroup
 
 /**
  * struct intel_pingroup - Description about group of pins
@@ -38,26 +39,6 @@ struct intel_function {
     char *name;
     char * const *groups;
     size_t ngroups;
-};
-
-/**
- * struct intel_padgroup - Hardware pad group information
- * @reg_num: GPI_IS register number
- * @base: Starting pin of this group
- * @size: Size of this group (maximum is 32).
- * @gpio_base: Starting GPIO base of this group (%0 if matches with @base,
- *             and %-1 if no GPIO mapping should be created)
- * @padown_num: PAD_OWN register number (assigned by the core driver)
- *
- * If pad groups of a community are not the same size, use this structure
- * to specify them.
- */
-struct intel_padgroup {
-    UInt32 reg_num;
-    UInt32 base;
-    UInt32 size;
-    SInt32 gpio_base;
-    UInt32 padown_num;
 };
 
 /**

@@ -10,9 +10,13 @@ FLAGS := -std=c++17 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=al
 test: $(BUILD)/driver_tests
 	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/driver_tests
 
+RUST := ../VoodooGPIOCoreRust
+RUST_OBJ := $(RUST)/target/obj/voodoo_gpio_core.o
+
 $(BUILD)/driver_tests: DriverTests.cpp mock/mock.h $(shell find $(SRC) -name '*.cpp' -o -name '*.hpp' -o -name '*.h') FORCE
 	mkdir -p $(BUILD)
-	$(CXX) $(FLAGS) DriverTests.cpp $(shell find $(SRC) -name '*.cpp') -o $@
+	$(RUST)/build-object.sh
+	$(CXX) $(FLAGS) DriverTests.cpp $(shell find $(SRC) -name '*.cpp') $(RUST_OBJ) -o $@
 
 clean:
 	rm -rf $(BUILD)
